@@ -1,0 +1,221 @@
+"""The worker owns the live console session. Tk only exchanges data through queues."""
+from queue import Queue, Empty
+import asyncio
+from . import screen_vision, voice_screen
+from threading import Event
+from time import monotonic
+
+import httpx
+
+from .presentation import attach
+
+
+class Session:
+    def __init__(self):
+        self.inputs = Queue()
+        self.events = Queue()
+        self.closing = Event()
+        self.stop_voice = Event()
+        self.interrupt = Event()
+        self.started = False
+        self.drafting = Event()
+
+    def post(self, event, data):
+        self.events.put((event, data))
+
+    def key(self):
+        if self.closing.is_set() or self.stop_voice.is_set():
+            return "\x1b"
+        if self.interrupt.is_set():
+            self.interrupt.clear()
+            return " "
+        return ""
+
+    def close(self):
+        self.closing.set()
+        self.inputs.put("quit")
+
+    def message(self, *args):
+        text = " ".join(map(str, args)).strip().removesuffix("\n>").strip()
+        if not self.started:
+            if text.startswith("Saved:"):
+                self.post("notice", text)
+            return
+        if text.startswith(("[MIC ", "[Speaking", "Waiting for Hey Ultron")):
+            return
+        if text.startswith(("New chat on ", "Note forgotten.", "Note updated. Recent local", "Updated. Recent local chat cleared")):
+            self.post("clear", None)
+        if text.startswith(("ULTRON [daily] ", "ULTRON [unfinished] ", "ULTRON [intention] ", "ULTRON [goal] ")):
+            self.post("checkin", text.partition("] ")[2])
+            return
+        if text.startswith(("ULTRON:", "ULTRON [")) and "\n>" not in str(args[0]):
+            self.post("reply", text.partition(":")[2].strip())
+        elif text.startswith("Heard:"):
+            self.post("heard", text[6:].strip())
+        elif text.startswith(("ULTRON:", "ULTRON [")):
+            self.post("notice", text.replace("Type /continue.", "Send 'continue' to discuss it."))
+        else:
+            self.post("message", text)
+
+    def notebook(self, client, checks, job):
+        op, scope, *args = job
+        if scope != checks.scope:
+            raise ValueError()
+        path = "/v1/memories"
+        if op == "backup":
+            action = args[0]
+            result = client.post("/v1/backups/"+action,timeout=45).raise_for_status().json()
+            self.post("backup_result",result)
+            return
+        if op == "pin":
+            row = args[0]
+            client.put(path+"/pin",json=dict(scope=scope,id=row["id"],updated=row["updated"],
+                                              pinned=not row["pinned"])).raise_for_status()
+        elif op == "add":
+            kind, value = args
+            client.post(path, json=dict(scope=scope, kind=kind, text=value)).raise_for_status()
+        elif op in {"edit", "forget"}:
+            note, value = args
+            if note["scope"] != scope:
+                raise ValueError()
+            url = path + "/" + note["id"]
+            if op == "edit":
+                client.patch(url, params={"expected":note["updated"]},
+                             json=dict(scope=scope, text=value)).raise_for_status()
+            else:
+                client.delete(url, params={"expected":note["updated"], "scope":scope}).raise_for_status()
+            checks.clear_context()
+            self.post("clear", None)
+        elif op not in {"list","search","review"}:
+            raise ValueError()
+        if op in {"add","edit","forget"}:
+            self.post("message", {"edit":"Note updated.", "add":"Note saved.", "forget":"Note forgotten."}[op])
+        query = args[0] if op == "search" else ""
+        rows = client.post(path+"/explore",json=dict(scope=scope,query=query),timeout=20).raise_for_status().json()
+        if op == "review":
+            rows = [row for row in rows if row["review"]]
+        self.post("backup_status",client.get("/v1/backups").raise_for_status().json())
+        self.post("notes", (scope, rows))
+
+    def spoken_screen(self, client, checks, kind, text):
+        """Wait for Tk without listening, then analyze the owner-approved selection."""
+        from .speech import VoiceExit
+        if not checks.local or self.stop_voice.is_set() or self.closing.is_set():
+            raise VoiceExit()
+        request = voice_screen.Request(kind,text,checks.scope)
+        self.post("voice_screen", request)
+        try:
+            while not request.ready.wait(.05):
+                if self.stop_voice.is_set() or self.closing.is_set():
+                    raise VoiceExit()
+                if monotonic() >= request.deadline:
+                    return "Screen request timed out.", False
+            preview = request.preview
+            if not preview:
+                return request.failure, False
+            if (self.stop_voice.is_set() or self.closing.is_set() or not checks.local
+                    or checks.scope != request.scope or preview.cancel.is_set()):
+                preview.discard()
+                raise VoiceExit()
+            try:
+                if not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]:
+                    return "Local Ollama is unavailable.", False
+                preview.prepare_learning(client,checks.scope)
+                answer = asyncio.run(screen_vision.analyze(preview))
+                if self.stop_voice.is_set() or self.closing.is_set():
+                    raise VoiceExit()
+                if preview.cancel.is_set():
+                    return "Screen analysis cancelled.", False
+                self.post("screen_reply",answer)
+                return voice_screen.speakable(answer), True
+            except screen_vision.ScreenError as exc:
+                return str(exc), False
+            except (httpx.HTTPError,KeyError,ValueError,TypeError):
+                return "Local screen analysis failed.", False
+            finally:
+                preview.image = None
+                self.post("screen_end",None)
+        finally:
+            if not request.ready.is_set() or request.preview:
+                self.post("voice_screen_stop",request)
+
+    def read(self, client, checks, dialogue, coordinator, provider, language, style, owner):
+        self.started = True
+        while not self.closing.is_set():
+            if dialogue.pending and monotonic() >= dialogue.pending[1]:
+                dialogue.pending = None
+            if coordinator.steps and monotonic() >= coordinator.deadline:
+                coordinator.steps.clear()
+            deadline = 0
+            if dialogue.pending:
+                deadline = dialogue.pending[1]
+            if coordinator.steps and not coordinator.missing():
+                deadline = coordinator.deadline
+            settings = client.get("/v1/initiative").raise_for_status().json()
+            history = client.get("/v1/continuity", params={"scope":checks.scope}).raise_for_status().json()
+            self.post("ready", dict(continuity=history["enabled"], scope=checks.scope, provider=provider, language=language,
+                style=style, owner=owner, observing=checks.context.enabled, focus=checks.context.focus,
+                initiative=settings["enabled"], daily=settings["daily"], period=settings["period"], paused=settings["paused"], deadline=deadline,
+                pending=bool(dialogue.pending or coordinator.steps)))
+            expires = coordinator.deadline if coordinator.steps else deadline
+            try:
+                item = self.inputs.get(timeout=max(.01, expires - monotonic()) if expires else None)
+            except Empty:
+                self.post("message", "Request expired. No pending steps ran.")
+                continue
+            if self.closing.is_set():
+                break
+            if isinstance(item, tuple):
+                if item[0] == "screen":
+                    preview = item[1]
+                    try:
+                        if (not checks.local or provider != "ollama" or dialogue.pending or coordinator.steps
+                                or not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]):
+                            raise screen_vision.ScreenError("Screen analysis needs an idle local Ollama session.")
+                        with checks.lock:
+                            preview.prepare_learning(client, checks.scope)
+                            answer = asyncio.run(screen_vision.analyze(preview))
+                            checks.next_poll = monotonic() + 60
+                        if not preview.cancel.is_set():
+                            self.post("screen_reply",answer)
+                    except screen_vision.ScreenError as exc:
+                        self.post("message",str(exc))
+                    except Exception:
+                        self.post("message","Local screen analysis failed. No cloud fallback.")
+                    finally:
+                        preview.image = None
+                        self.post("screen_end",None)
+                    continue
+                if item[0] == "decision":
+                    if item[1] != deadline or monotonic() >= deadline:
+                        self.post("message", "That approval expired. Send a fresh request.")
+                        continue
+                    return "yes" if item[2] else "no"
+                if item[0] != "list" and (dialogue.pending or coordinator.steps):
+                    self.post("message", "Finish or cancel the pending request before editing notes.")
+                    continue
+                try:
+                    with checks.lock:
+                        self.notebook(client, checks, item)
+                except (httpx.HTTPError, ValueError, KeyError):
+                    self.post("message", "Note operation unconfirmed. Refresh and check the current note.")
+                continue
+            return item.strip()
+        return "quit"
+
+    def serve(self, client):
+        import start
+        attach(self)
+        try:
+            start.run(client, desktop=self)
+        finally:
+            attach(None)
+
+    def worker(self):
+        import start
+        try:
+            start.main(self.serve)
+        except (Exception, SystemExit) as exc:
+            self.post("error", "Local session stopped (" + type(exc).__name__ + "). Check settings and restart.")
+        finally:
+            self.post("closed", None)
