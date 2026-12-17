@@ -11,7 +11,7 @@ from .orchestration import Coordinator, CONTROL, describe, delay
 from .planning import Plan, Step
 from .personal import intent
 from .speech import Speech, SpeechError, VoiceExit
-from .api import Correction
+from .contracts import Correction
 
 
 def clean(text):

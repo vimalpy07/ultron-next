@@ -1,28 +1,24 @@
 import asyncio
-import re
 from . import memory, initiative, planning, documents, continuity, knowledge, backups
-from pydantic import field_validator
 from contextlib import asynccontextmanager
 import json
 from secrets import compare_digest
 from time import time
-from typing import Literal, Annotated
+from typing import Literal
 
 from fastapi import FastAPI, Request, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, AwareDatetime, StrictBool
+from pydantic import Field, AwareDatetime, StrictBool
 from sqlalchemy.exc import SQLAlchemyError
 
 from .config import Settings
+# Preserve the original public import paths for existing callers.
+from .contracts import Payload, Scope, Correction, Note
 from .gateway import Gateway, ProviderError
 from .personality import Conversations, ConversationError, LanguageMismatch
 from .policy import Actor, require
 from .store import Conflict, Store
-
-
-class Payload(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
 class Reminder(Payload):
@@ -38,9 +34,6 @@ class Pause(Payload):
 class Ask(Payload):
     provider: Literal["ollama", "gemini"]
     prompt: str = Field(min_length=1, max_length=4000)
-
-
-Scope = Annotated[str, Field(pattern=r"^(personal|project/[a-z0-9_-]{1,40})$")]
 
 
 class CheckIn(Payload):
@@ -71,25 +64,6 @@ class CheckInFeedback(Selection):
 class Search(Payload):
     scope: Scope
     query: str = Field(default="", max_length=500)
-
-
-class Correction(Payload):
-    scope: Scope
-    text: str = Field(min_length=1, max_length=500)
-
-    @field_validator("text")
-    @classmethod
-    def validate_text(cls, value):
-        if any(not c.isprintable() for c in value) or re.search(
-            r"(?i)password|passcode|private key|api[ _-]?key|bearer\s|secret|token\b|sk-[a-z0-9]{12,}",
-            memory.folded(value)
-        ):
-            raise ValueError("Unsafe text")
-        return value
-
-
-class Note(Correction):
-    kind: Literal["preference", "experience", "fact", "procedure", "goal", "intention", "unfinished"]
 
 
 class NoteGroup(Payload):

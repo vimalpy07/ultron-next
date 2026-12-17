@@ -4,7 +4,7 @@ import re
 from time import monotonic
 from pydantic import ValidationError
 
-from .api import Note, Correction
+from .contracts import Note, Correction
 from .memory import folded
 from .documents import extract, LIMIT
 from .personal import Update, field, sentences, proposal

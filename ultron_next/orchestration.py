@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from .api import Correction
+from .contracts import Correction
 from .interaction import classify
 from .documents import is_document
 from .continuity import request as discussion_request
