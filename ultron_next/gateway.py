@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import httpx
+from . import ollama_transport
 from .planning import Plan, RULES
 from .personality import instruction, LANGUAGES
 
@@ -30,10 +31,8 @@ class Gateway:
         if model.startswith("qwen3.5:"):
             body["think"] = False
         try:
-            async with httpx.AsyncClient(timeout=60, trust_env=False, transport=self.transport) as client:
-                response = await client.post("http://127.0.0.1:11434/api/chat", json=body)
-                response.raise_for_status()
-                data = response.json()
+            async with ollama_transport.session(timeout=60, transport=self.transport) as local:
+                data = await local.chat(body)
                 text = data["message"]["content"]
                 if data.get("done_reason") == "length" or not isinstance(text, str) or len(text) > 12000:
                     raise ValueError()
@@ -68,10 +67,9 @@ class Gateway:
         if model.startswith("qwen3.5:"):
             body["think"] = False
         try:
-            async with httpx.AsyncClient(timeout=12, trust_env=False, transport=self.transport) as client:
-                response = await asyncio.wait_for(client.post("http://127.0.0.1:11434/api/chat", json=body), 12)
-                response.raise_for_status()
-                data = json.loads(response.json()["message"]["content"])
+            async with ollama_transport.session(timeout=12, transport=self.transport) as local:
+                envelope = await local.chat(body, post_timeout=12)
+                data = json.loads(envelope["message"]["content"])
                 ids = data["matches"]
                 if (set(data) != {"matches"} or not isinstance(ids,list) or len(ids)>3 or
                         any(type(i) is not int or not 0 <= i < len(records) for i in ids)):
@@ -105,13 +103,11 @@ class Gateway:
             prompt += "\n\nReply guidance: " + LANGUAGES[language]
         turns.append(("user", prompt))
         if provider == "ollama":
-            url = "http://127.0.0.1:11434/api/chat"
             body = {"model": model, "stream": False, "options": {"num_predict": 600},
                     "messages": [{"role": "system", "content": system}] +
                                 [{"role": role, "content": content} for role, content in turns]}
             if model.startswith("qwen3.5:"):
                 body["think"] = False
-            headers = {}
         else:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             headers = {"x-goog-api-key": self.cfg.gemini_key}
@@ -120,19 +116,21 @@ class Gateway:
                                   "parts": [{"text": content}]} for role, content in turns],
                     "generationConfig": {"maxOutputTokens": 600}}
         try:
-            async with httpx.AsyncClient(timeout=85, trust_env=False, transport=self.transport) as client:
-                response = await client.post(url, json=body, headers=headers)
-                response.raise_for_status()
-                data = response.json()
-                if provider == "ollama":
+            if provider == "ollama":
+                async with ollama_transport.session(timeout=85, transport=self.transport) as local:
+                    data = await local.chat(body)
                     text = data["message"]["content"]
-                else:
+            else:
+                async with httpx.AsyncClient(timeout=85, trust_env=False, transport=self.transport) as client:
+                    response = await client.post(url, json=body, headers=headers)
+                    response.raise_for_status()
+                    data = response.json()
                     parts = data["candidates"][0]["content"]["parts"]
                     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-                if not isinstance(text, str) or not text.strip():
-                    raise ValueError()
-                if len(text) > 12000:
-                    raise ValueError()
-                return text.strip()
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError()
+            if len(text) > 12000:
+                raise ValueError()
+            return text.strip()
         except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
             raise ProviderError("No usable model response.") from None

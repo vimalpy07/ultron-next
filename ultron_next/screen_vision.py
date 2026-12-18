@@ -14,10 +14,10 @@ from time import monotonic
 import httpx
 from .awareness import Windows, bind
 from .policy import Actor, require
-from . import screen_help, screen_compare
+from . import ollama_transport, screen_help, screen_compare
 
 MODEL = "qwen3.5:4b"
-URL = "http://127.0.0.1:11434/api/"
+URL = ollama_transport.BASE_URL
 MAX_BYTES = 5 * 1024 * 1024
 PREVIEW_SECONDS = 60
 DEFAULT = "Explain the visible screen in simple English. Highlight any visible error and suggest a next step."
@@ -281,10 +281,8 @@ def _redact_answer(answer):
 async def _ask(preview, transport):
     follow = isinstance(preview, FollowUp)
     content = preview.take()
-    async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False, timeout=90) as client:
-        info = await client.post(URL+"show",json={"model":MODEL},timeout=5)
-        info.raise_for_status()
-        model = info.json()
+    async with ollama_transport.session(timeout=90, transport=transport) as local:
+        model = await local.show(MODEL, timeout=5)
         if (not isinstance(model.get("capabilities"),list) or "vision" not in model["capabilities"]
                 or model.get("remote_host") or model.get("remote_model")):
             raise ScreenError("The installed 4B model is not available for local vision.")
@@ -321,9 +319,7 @@ async def _ask(preview, transport):
                 "messages":[{"role":"system","content":system},user]}
         if schema:
             body["format"] = schema
-        response = await client.post(URL+"chat",json=body)
-        response.raise_for_status()
-        data = response.json()
+        data = await local.chat(body)
         message = data["message"]
         answer = message["content"]
         if (message.get("tool_calls") or not isinstance(answer,str) or not answer.strip()
