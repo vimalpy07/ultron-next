@@ -194,3 +194,70 @@ class ArtifactTests(unittest.TestCase):
 
     def test_unapproved_root(self):
         self.assertIsNone(mi.verified_digest(Path("relative"), encode(self.named), self.selected))
+
+    def add_source_labels(self):
+        self.weight["from"] = "model.gguf"
+        projector = self.put("application/vnd.ollama.image.projector", b"synthetic projector")
+        projector["from"] = "mmproj.gguf"
+        self.named["layers"].insert(0, projector)
+        self.selected = sha(encode(self.named))
+
+    def test_source_labels_in_direct_and_compatibility_manifests(self):
+        self.add_source_labels()
+        self.assertEqual(self.verify(encode(self.named)), self.selected)
+        self.assertEqual(self.verify(self.anchor()), self.selected)
+
+    def test_weight_source_without_projector(self):
+        self.weight["from"] = "model.gguf"
+        raw = encode(self.named)
+        self.assertEqual(mi.verified_digest(self.root, raw, sha(raw)), sha(raw))
+
+    def test_source_labels_are_specific_to_layer_type(self):
+        self.add_source_labels()
+        for index, wrong in ((0, "model.gguf"), (1, "mmproj.gguf"), (2, "model.gguf")):
+            with self.subTest(index=index):
+                obj = deepcopy(self.named)
+                obj["layers"][index]["from"] = wrong
+                self.reject_even_if_pinned(obj)
+        self.named["config"]["from"] = "model.gguf"
+        self.reject_even_if_pinned(self.named)
+
+    def test_source_forbidden_on_index_and_child_descriptors(self):
+        for index in (-1, -2):
+            obj = json.loads(self.anchor())
+            obj["layers"][index]["from"] = "model.gguf"
+            self.assertIsNone(self.verify(encode(obj)))
+
+    def test_invalid_source_rejected_before_file_access(self):
+        for value in (None, False, 1, [], {}, "", " model.gguf", "model.gguf\n",
+                      "other.gguf", "../model.gguf", r"C:\model.gguf",
+                      "https://example.invalid/model.gguf", "example:cloud"):
+            self.weight["from"] = value
+            with self.subTest(value=value), patch.object(mi, "_blob", side_effect=AssertionError):
+                self.reject_even_if_pinned(self.named)
+
+    def test_source_does_not_relax_descriptor_fields(self):
+        self.weight["from"] = "model.gguf"
+        for field in ("mediaType", "digest", "size"):
+            obj = deepcopy(self.named)
+            del obj["layers"][0][field]
+            self.reject_even_if_pinned(obj)
+        self.weight["extra"] = True
+        self.reject_even_if_pinned(self.named)
+
+    def test_source_cannot_replace_digest_or_weight(self):
+        old_digest = self.selected
+        self.add_source_labels()
+        raw = self.anchor()
+        self.assertIsNone(mi.verified_digest(self.root, raw, old_digest))
+        (self.root / "model.gguf").write_bytes(self.weight_path.read_bytes())
+        self.weight_path.write_bytes(b"x" * self.weight["size"])
+        self.assertIsNone(self.verify(raw))
+        self.weight_path.unlink()
+        self.assertIsNone(self.verify(raw))
+
+    def test_source_must_match_selected_child(self):
+        self.add_source_labels()
+        obj = json.loads(self.anchor())
+        del obj["layers"][1]["from"]
+        self.assertIsNone(self.verify(encode(obj)))

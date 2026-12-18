@@ -10,6 +10,9 @@ MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 INDEX = "application/vnd.ollama.manifest.list.v2+json"
 CONFIG = "application/vnd.docker.container.image.v1+json"
 WEIGHT = "application/vnd.ollama.image.model"
+PROJECTOR = "application/vnd.ollama.image.projector"
+# Inert labels only. Blob lookup always uses the validated SHA-256 digest.
+_SOURCE_LABELS = {WEIGHT: "model.gguf", PROJECTOR: "mmproj.gguf"}
 MAX_METADATA = 4 * 1024 * 1024
 
 
@@ -19,8 +22,10 @@ def _require(condition):
 
 
 def _descriptor(row):
-    _require(type(row) is dict and set(row) == {"mediaType", "digest", "size"})
+    _require(type(row) is dict and set(row) - {"from"} == {"mediaType", "digest", "size"})
     _require(type(row["mediaType"]) is str and type(row["size"]) is int and row["size"] > 0)
+    if "from" in row:
+        _require(row["mediaType"] in _SOURCE_LABELS and row["from"] == _SOURCE_LABELS[row["mediaType"]])
     value = row["digest"]
     _require(type(value) is str and value.startswith("sha256:") and valid_digest(value[7:]))
     return value[7:]
@@ -104,7 +109,7 @@ def _verify(root, raw, expected):
         _require(key not in config or config[key] == "")
     _require(sum(row["mediaType"] == WEIGHT for row in layers) == 1)
     for row in layers:
-        _require(row["mediaType"] in {WEIGHT, "application/vnd.ollama.image.projector",
+        _require(row["mediaType"] in {WEIGHT, PROJECTOR,
                                      "application/vnd.ollama.image.template",
                                      "application/vnd.ollama.image.license",
                                      "application/vnd.ollama.image.params"})
