@@ -3,6 +3,7 @@ import isolated_test_env  # Install test guards before application imports.
 from dataclasses import replace
 from unittest.mock import patch
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from fastapi.testclient import TestClient
 from test_core import Isolated
 from ultron_next.api import create_app
@@ -37,13 +38,14 @@ class Storage(Isolated):
 class Memory(Isolated):
     def setUp(self):
         super().setUp()
+        self.enterContext(synthetic_evidence())
         self.calls = []
         def fake(req):
             self.calls.append(req.content.decode())
             return httpx.Response(200, json={"message": {"content": "reply"},
                 "candidates": [{"content": {"parts": [{"text": "reply"}]}}]})
-        cfg = replace(self.cfg, ollama_model="test", gemini_model="test", gemini_key="fake", cloud=True)
-        self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, httpx.MockTransport(fake))),
+        cfg = replace(self.cfg, ollama_model="test:local", gemini_model="test", gemini_key="fake", cloud=True)
+        self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, mock_ollama(fake))),
                                                 headers=self.headers))
         self.path = "/v1/memories"
 

@@ -31,7 +31,7 @@ def _descriptor(row):
     return value[7:]
 
 
-def _blob(root, row, *, metadata=False):
+def _blob(root, row, *, metadata=False, check_layer=None, observe_metadata=None):
     digest = _descriptor(row)
     # Never join a manifest-supplied path. Reject redirects outside the approved tree.
     directory = root / "blobs"
@@ -49,8 +49,13 @@ def _blob(root, row, *, metadata=False):
             _require(info.st_size <= MAX_METADATA)
             data = source.read(MAX_METADATA + 1)
             _require(len(data) == info.st_size and hashlib.sha256(data).hexdigest() == digest)
+            if observe_metadata is not None:
+                observe_metadata(path, source, info)
             return data
-        _require(hashlib.file_digest(source, "sha256").hexdigest() == digest)
+        if check_layer is None:
+            _require(hashlib.file_digest(source, "sha256").hexdigest() == digest)
+        else:
+            check_layer(path, source, digest)
 
 
 def _manifest(raw, media):
@@ -72,7 +77,7 @@ def _manifest(raw, media):
     return obj
 
 
-def _verify(root, raw, expected):
+def _verify(root, raw, expected, *, check_layer=None, serving_paths=None, observe_metadata=None):
     _require(valid_digest(expected) and root.is_absolute())
     root = root.resolve(strict=True)
     named = _manifest(raw, MANIFEST)
@@ -82,7 +87,7 @@ def _verify(root, raw, expected):
     if refs or indexes:
         # The legacy anchor includes the selected child and a multi-platform list.
         _require(len(refs) == len(indexes) == 1 and _descriptor(refs[0]) == expected)
-        index = _manifest(_blob(root, indexes[0], metadata=True), INDEX)
+        index = _manifest(_blob(root, indexes[0], metadata=True, observe_metadata=observe_metadata), INDEX)
         entries = index["manifests"]
         _require(type(entries) is list and 1 <= len(entries) <= 2)
         by_runner = {}
@@ -95,7 +100,7 @@ def _verify(root, raw, expected):
                      and valid_digest(entry["digest"][7:]) and entry["digest"] not in by_runner.values())
             by_runner[runner] = entry["digest"]
         _require(by_runner.get("llamacpp") == refs[0]["digest"])
-        child = _manifest(_blob(root, refs[0], metadata=True), MANIFEST)
+        child = _manifest(_blob(root, refs[0], metadata=True, observe_metadata=observe_metadata), MANIFEST)
         _require(child.get("runner") == named.get("runner") == "llamacpp")
         _require(child["config"] == named["config"])
         _require(child["layers"] == [row for row in layers if row not in refs + indexes])
@@ -103,17 +108,21 @@ def _verify(root, raw, expected):
     else:
         _require(hashlib.sha256(raw).hexdigest() == expected)
 
-    config = strict_json(_blob(root, named["config"], metadata=True))
+    config = strict_json(_blob(root, named["config"], metadata=True, observe_metadata=observe_metadata))
     _require(type(config) is dict and config.get("model_format") == "gguf")
     for key in ("remote_host", "remote_model"):
         _require(key not in config or config[key] == "")
     _require(sum(row["mediaType"] == WEIGHT for row in layers) == 1)
+    if serving_paths is not None:
+        by_type = (row for kind in (WEIGHT, PROJECTOR) for row in layers if row["mediaType"] == kind)
+        _require(serving_paths == tuple(root / "blobs" / ("sha256-" + _descriptor(row))
+                                        for row in by_type))
     for row in layers:
         _require(row["mediaType"] in {WEIGHT, PROJECTOR,
                                      "application/vnd.ollama.image.template",
                                      "application/vnd.ollama.image.license",
                                      "application/vnd.ollama.image.params"})
-        _blob(root, row)
+        _blob(root, row, check_layer=check_layer)
     return expected
 
 

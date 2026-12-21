@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from start import run
 from test_core import Isolated
@@ -194,6 +195,7 @@ class Restart(Isolated):
 class Ranking(Isolated):
     def setUp(self):
         super().setUp()
+        self.enterContext(synthetic_evidence())
         self.calls=[]
         self.matches=[0]
         def fake(req):
@@ -205,8 +207,8 @@ class Ranking(Isolated):
                 answer="reply"
             return httpx.Response(200,json={"message":{"content":answer},
                 "candidates":[{"content":{"parts":[{"text":"cloud"}]}}]})
-        cfg=replace(self.cfg,ollama_model="test",cloud=True,gemini_key="fake",gemini_model="test")
-        self.api=self.enterContext(TestClient(create_app(cfg,Gateway(cfg,httpx.MockTransport(fake))),headers=self.headers))
+        cfg=replace(self.cfg,ollama_model="test:local",cloud=True,gemini_key="fake",gemini_model="test")
+        self.api=self.enterContext(TestClient(create_app(cfg,Gateway(cfg,mock_ollama(fake))),headers=self.headers))
         for scope,text in [("personal","I practise violin."),("project/demo","private project")]:
             self.api.post("/v1/memories",json=dict(scope=scope,kind="fact",text=text)).raise_for_status()
 

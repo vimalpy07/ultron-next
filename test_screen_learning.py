@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from ultron_next import screen_help, screen_vision as vision
 
@@ -14,6 +15,7 @@ def note(text, **extra):
 
 class LearningTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(synthetic_evidence())
         self.client = Mock()
         self.preview = vision.Preview(b"\x89PNG\r\n\x1a\nexample", "Explain this error")
 
@@ -57,7 +59,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
         self.preview.prepare_learning(self.client,"personal")
         def handler(request):
             if request.url.path == "/api/show":
-                return httpx.Response(200,json={"capabilities":["vision"]})
+                return httpx.Response(200,json={"capabilities":["completion","vision"]})
             system = json.loads(request.content)["messages"][0]["content"]
             self.assertIn("small worked example",system)
             self.assertNotIn("75 words",system)
@@ -65,7 +67,7 @@ class LearningTests(unittest.IsolatedAsyncioTestCase):
             data = dict(readable=True,topic="Error",visible="422",explanation="Missing ID",
                         steps=["Check ID"],check="Compare fields")
             return httpx.Response(200,json={"done":True,"message":{"content":json.dumps(data)}})
-        result = await vision.analyze(self.preview,httpx.MockTransport(handler))
+        result = await vision.analyze(self.preview,mock_ollama(handler, vision=True))
         self.assertIn("Learning preferences included",result)
         self.assertFalse(self.preview.hints)
         self.assertIsNone(self.preview.image)

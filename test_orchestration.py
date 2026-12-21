@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from unittest.mock import patch
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from fastapi.testclient import TestClient
 
 from start import CheckIns, run
@@ -21,6 +22,7 @@ def step(action, value, seconds=0):
 class Plans(Isolated):
     def setUp(self):
         super().setUp()
+        self.enterContext(synthetic_evidence())
         self.calls = []
         self.now = 0
         self.coordinator = Coordinator(lambda: self.now)
@@ -37,7 +39,7 @@ class Plans(Isolated):
             return httpx.Response(200, json={"message": {"content": reply}})
 
         cfg = replace(self.cfg, ollama_model="qwen3.5:9b")
-        gateway = Gateway(cfg, httpx.MockTransport(fake))
+        gateway = Gateway(cfg, mock_ollama(fake))
         self.api = self.enterContext(TestClient(create_app(cfg, gateway), headers=self.headers))
         self.store = self.api.app.state.store
 

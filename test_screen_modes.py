@@ -8,12 +8,17 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from PIL import Image, ImageGrab
 from ultron_next import screen_vision as vision
 from ultron_next.screen_review import ScreenReview
 
 
 class ScreenModes(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(synthetic_evidence())
+
     def test_typed_routes(self):
         for text, expected in [
             ("Explain my active window", "window"),
@@ -114,12 +119,12 @@ class ScreenModes(TestCase):
         seen=[]
         def handle(req):
             if req.url.path=="/api/show":
-                return httpx.Response(200,json={"capabilities":["vision"]})
+                return httpx.Response(200,json={"capabilities":["completion","vision"]})
             raw=base64.b64decode(json.loads(req.content)["messages"][1]["images"][0])
             with Image.open(io.BytesIO(raw)) as view:
                 self.assertEqual(view.size,(400,300))
                 self.assertEqual(view.getcolors(),[(120000,(0,128,0))])
             seen.append(raw==image)
             return httpx.Response(200,json={"done":True,"message":{"content":"Green"}})
-        self.assertEqual(asyncio.run(vision.analyze(preview,httpx.MockTransport(handle))),"Green")
+        self.assertEqual(asyncio.run(vision.analyze(preview,mock_ollama(handle, vision=True))),"Green")
         self.assertEqual(seen,[True])

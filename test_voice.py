@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from unittest.mock import Mock, patch
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from fastapi.testclient import TestClient
 
 from start import CheckIns, run
@@ -47,6 +48,7 @@ class Audio:
 class VoiceTests(Isolated):
     def setUp(self):
         super().setUp()
+        self.enterContext(synthetic_evidence())
         self.calls = []
         self.actions = [dict(action="reminder", value="stretch", seconds=120)]
         def fake(req):
@@ -55,8 +57,8 @@ class VoiceTests(Isolated):
             self.calls.append(body)
             text = json.dumps({"steps":self.actions}) if "format" in body else "The answer is four."
             return httpx.Response(200, json={"message":{"content":text}})
-        cfg = replace(self.cfg, ollama_model="test")
-        self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, httpx.MockTransport(fake))),
+        cfg = replace(self.cfg, ollama_model="test:local")
+        self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, mock_ollama(fake))),
                                                 headers=self.headers))
         self.checks = CheckIns()
         self.sessions = {}

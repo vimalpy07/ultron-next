@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from ultron_next import screen_vision as vision, screen_compare as compare
 from ultron_next.desktop import Window
@@ -14,6 +15,7 @@ from ultron_next.desktop import Window
 
 class CompareTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(synthetic_evidence())
         self.info = dict(first="HTTP 422", last="PRIVATE FOLLOWUP", scope="personal",
                          expires=monotonic()+300)
         self.image = b"\x89PNG\r\n\x1a\nnew crop"
@@ -25,12 +27,12 @@ class CompareTests(unittest.IsolatedAsyncioTestCase):
     def handle(self,request):
         self.assertEqual(request.url.host,"127.0.0.1")
         if request.url.path.endswith("show"):
-            return httpx.Response(200,json=dict(capabilities=["vision"]))
+            return httpx.Response(200,json=dict(capabilities=["completion","vision"]))
         self.calls.append(json.loads(request.content))
         return httpx.Response(200,json=dict(done=True,message=dict(content=json.dumps(self.result))))
 
     async def run_once(self):
-        return await vision.analyze(self.preview,httpx.MockTransport(self.handle))
+        return await vision.analyze(self.preview,mock_ollama(self.handle, vision=True))
 
     def test_route(self):
         for line in ("Check again. Did I fix it?", "did I fix it?", "Check it again", "What changed?"):

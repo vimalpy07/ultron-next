@@ -4,6 +4,7 @@ import json
 import unittest
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from ultron_next import screen_help as help_ui, screen_vision as vision
 
@@ -55,6 +56,7 @@ class HelpTests(unittest.TestCase):
 
 class LocalTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(synthetic_evidence())
         self.preview = vision.Preview(b"\x89PNG\r\n\x1a\nfictional", "Explain this error")
         self.calls = []
         self.reply = dict(done=True, message=dict(content=response(visible="token=fictional")))
@@ -63,9 +65,9 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.url.host, "127.0.0.1")
             self.calls.append(json.loads(request.content))
             if request.url.path == "/api/show":
-                return httpx.Response(200,json={"capabilities":["vision"]})
+                return httpx.Response(200,json={"capabilities":["completion","vision"]})
             return httpx.Response(200,json=self.reply)
-        self.transport = httpx.MockTransport(handler)
+        self.transport = mock_ollama(handler, vision=True)
 
     async def test_once(self):
         self.assertFalse(self.preview.approve("unknown"))

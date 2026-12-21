@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from ultron_next.gateway import Gateway, ProviderError
 from ultron_next import screen_vision as vision
@@ -15,12 +16,13 @@ from ultron_next import screen_vision as vision
 
 class ModelContracts(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(synthetic_evidence())
         self.calls = []
         self.cfg = SimpleNamespace(owner="Example", ollama_model="qwen3.5:9b",
                                    cloud=True, gemini_model="demo", gemini_key="synthetic")
-        self.gateway = Gateway(self.cfg, httpx.MockTransport(self.handle))
+        self.gateway = Gateway(self.cfg, mock_ollama(self.handle, vision=True))
         self.payload = {"message": {"content": " reply "}, "done": True}
-        self.metadata = {"capabilities": ["vision"]}
+        self.metadata = {"capabilities": ["completion", "vision"]}
         self.failure = None
         self.rows = [{"text": "first"}, {"text": "second"}]
 
@@ -126,7 +128,7 @@ class ModelContracts(unittest.IsolatedAsyncioTestCase):
     async def test_remote_or_invalid_vision_metadata(self):
         for info in ({"remote_model": "demo"}, {"remote_host": "example.invalid"},
                      {"capabilities": []}, {"capabilities": "vision"}):
-            self.metadata = {"capabilities": ["vision"], **info}
+            self.metadata = {"capabilities": ["completion", "vision"], **info}
             self.calls.clear()
             with self.assertRaises(vision.ScreenError):
                 await self.visual()

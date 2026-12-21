@@ -12,6 +12,7 @@ import unittest
 
 from fastapi.testclient import TestClient
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from sqlalchemy.exc import OperationalError
 
 from ultron_next.api import create_app
@@ -132,6 +133,10 @@ class RuntimeTests(Isolated):
 
 
 class ApiTests(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(synthetic_evidence())
+
     def test_owner_boundary(self):
         client = self.client()
         for path in ("/health", "/v1/events", "/v1/inbox/stream", "/v1/identity"):
@@ -172,8 +177,8 @@ class ApiTests(Isolated):
                 return httpx.Response(200, json={"message": {"content": "local"}})
             self.assertNotIn("test-key", str(req.url))
             return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "cloud"}]}}]})
-        cfg = replace(self.cfg, cloud=True, gemini_key="test-key", gemini_model="test", ollama_model="test")
-        model = Gateway(cfg, httpx.MockTransport(fake))
+        cfg = replace(self.cfg, cloud=True, gemini_key="test-key", gemini_model="test", ollama_model="test:local")
+        model = Gateway(cfg, mock_ollama(fake))
         self.assertEqual(asyncio.run(model.ask("ollama", "test")), "local")
         self.assertEqual(asyncio.run(model.ask("gemini", "test")), "cloud")
         self.assertEqual(seen, ["127.0.0.1", "generativelanguage.googleapis.com"])
@@ -183,7 +188,7 @@ class ApiTests(Isolated):
         def fail(req):
             seen.append(req.url.host)
             return httpx.Response(500, text="private error")
-        gateway = Gateway(replace(self.cfg, ollama_model="test"), httpx.MockTransport(fail))
+        gateway = Gateway(replace(self.cfg, ollama_model="test:local"), mock_ollama(fail))
         with self.assertRaises(ProviderError) as err:
             asyncio.run(gateway.ask("ollama", "test"))
         self.assertNotIn("private", str(err.exception))

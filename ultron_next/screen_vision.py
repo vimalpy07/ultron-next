@@ -278,16 +278,16 @@ def _redact_answer(answer):
     return answer
 
 
-async def _ask(preview, transport):
+async def _ask(preview, transport, dispatch_check):
     follow = isinstance(preview, FollowUp)
     content = preview.take()
     async with ollama_transport.session(timeout=90, transport=transport) as local:
-        model = await local.show(MODEL, timeout=5)
-        if (not isinstance(model.get("capabilities"),list) or "vision" not in model["capabilities"]
-                or model.get("remote_host") or model.get("remote_model")):
-            raise ScreenError("The installed 4B model is not available for local vision.")
-        if preview.cancel.is_set():
-            raise ScreenError("Screen analysis cancelled.")
+        def before_send():
+            if preview.cancel.is_set() or monotonic() >= preview.expires:
+                raise ScreenError("Screen permission expired or analysis cancelled.")
+            if dispatch_check is not None:
+                dispatch_check()
+
         if isinstance(preview, Comparison):
             if not preview.previous or monotonic() >= preview.deadline:
                 raise ScreenError("Screen discussion expired.")
@@ -319,7 +319,7 @@ async def _ask(preview, transport):
                 "messages":[{"role":"system","content":system},user]}
         if schema:
             body["format"] = schema
-        data = await local.chat(body)
+        data = await local.chat(body, operation="vision", before_send=before_send)
         message = data["message"]
         answer = message["content"]
         if (message.get("tool_calls") or not isinstance(answer,str) or not answer.strip()
@@ -347,9 +347,9 @@ async def _ask(preview, transport):
         return answer
 
 
-async def analyze(preview, transport=None):
+async def analyze(preview, transport=None, *, dispatch_check=None):
     require(Actor.OWNER,"local_vision")
-    task = asyncio.create_task(_ask(preview,transport))
+    task = asyncio.create_task(_ask(preview,transport,dispatch_check))
     try:
         async with asyncio.timeout(100):
             while not task.done():

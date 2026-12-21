@@ -32,12 +32,12 @@ class Gateway:
             body["think"] = False
         try:
             async with ollama_transport.session(timeout=60, transport=self.transport) as local:
-                data = await local.chat(body)
+                data = await local.chat(body, operation="planning")
                 text = data["message"]["content"]
                 if data.get("done_reason") == "length" or not isinstance(text, str) or len(text) > 12000:
                     raise ValueError()
                 return Plan.model_validate_json(text)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        except (asyncio.TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
             raise ProviderError("No valid local plan.") from None
 
     async def related(self, question, candidates):
@@ -68,7 +68,7 @@ class Gateway:
             body["think"] = False
         try:
             async with ollama_transport.session(timeout=12, transport=self.transport) as local:
-                envelope = await local.chat(body, post_timeout=12)
+                envelope = await local.chat(body, operation="memory", post_timeout=12)
                 data = json.loads(envelope["message"]["content"])
                 ids = data["matches"]
                 if (set(data) != {"matches"} or not isinstance(ids,list) or len(ids)>3 or
@@ -118,7 +118,7 @@ class Gateway:
         try:
             if provider == "ollama":
                 async with ollama_transport.session(timeout=85, transport=self.transport) as local:
-                    data = await local.chat(body)
+                    data = await local.chat(body, operation="conversation")
                     text = data["message"]["content"]
             else:
                 async with httpx.AsyncClient(timeout=85, trust_env=False, transport=self.transport) as client:
@@ -132,5 +132,5 @@ class Gateway:
             if len(text) > 12000:
                 raise ValueError()
             return text.strip()
-        except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
+        except (asyncio.TimeoutError, httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
             raise ProviderError("No usable model response.") from None

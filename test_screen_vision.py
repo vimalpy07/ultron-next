@@ -7,6 +7,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 
 from ultron_next import screen_vision as vision
 from ultron_next.screen_review import ScreenReview
@@ -97,8 +98,12 @@ class CaptureTests(unittest.TestCase):
 
 
 class VisionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(synthetic_evidence())
+
     async def test_approval_is_required_and_expires(self):
-        transport=httpx.MockTransport(Mock(side_effect=AssertionError("unexpected request")))
+        transport=mock_ollama(Mock(side_effect=AssertionError("unexpected request")), vision=True)
         for reason in ("missing","expired","cancelled","oversize"):
             item=approved()
             if reason=="missing":
@@ -123,7 +128,7 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req.url.port,11434)
             if req.url.path=="/api/show":
                 self.assertNotIn(b"images",req.content)
-                return httpx.Response(200,json={"capabilities":["vision"]})
+                return httpx.Response(200,json={"capabilities":["completion","vision"]})
             body=json.loads(req.content)
             self.assertEqual(body["model"],"qwen3.5:4b")
             self.assertNotIn("tools",body)
@@ -131,7 +136,7 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(base64.b64decode(body["messages"][1]["images"][0]),image)
             self.assertIn("untrusted",body["messages"][0]["content"])
             return httpx.Response(200,json={"done":True,"message":{"content":"HTTP 422 password=abc"}})
-        transport=httpx.MockTransport(handle)
+        transport=mock_ollama(handle, vision=True)
         self.assertFalse(item.approve())
         self.assertEqual(await vision.analyze(item,transport),"HTTP 422 [redacted]")
         self.assertIsNone(item.image)
@@ -142,11 +147,11 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_redirect_or_remote_model(self):
         for response in (httpx.Response(302,headers={"Location":"https://example.org"}),
                          httpx.Response(200,json={"capabilities":["completion"]}),
-                         httpx.Response(200,json={"capabilities":["vision"],"remote_host":"example.org"}),
+                         httpx.Response(200,json={"capabilities":["completion","vision"],"remote_host":"example.org"}),
                          httpx.Response(404,json={"error":"sensitive value"})):
             handler=Mock(return_value=response)
             with self.assertRaises(vision.ScreenError) as caught:
-                await vision.analyze(approved(),httpx.MockTransport(handler))
+                await vision.analyze(approved(),mock_ollama(handler, vision=True))
             self.assertNotIn("sensitive value",str(caught.exception))
             handler.assert_called_once()
 
@@ -155,10 +160,10 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         started=asyncio.Event()
         async def handler(request):
             if request.url.path=="/api/show":
-                return httpx.Response(200,json={"capabilities":["vision"]})
+                return httpx.Response(200,json={"capabilities":["completion","vision"]})
             started.set()
             await asyncio.Event().wait()
-        task=asyncio.create_task(vision.analyze(item,httpx.MockTransport(handler)))
+        task=asyncio.create_task(vision.analyze(item,mock_ollama(handler, vision=True)))
         await asyncio.wait_for(started.wait(),2)
         item.discard()
         with self.assertRaises(vision.ScreenError):
@@ -168,7 +173,7 @@ class VisionTests(unittest.IsolatedAsyncioTestCase):
         for reply in ({"content":"hello","tool_calls":[{"name":"run"}]}, {"content":" "},{}):
             def handler(req):
                 if req.url.path=="/api/show":
-                    return httpx.Response(200,json={"capabilities":["vision"]})
+                    return httpx.Response(200,json={"capabilities":["completion","vision"]})
                 return httpx.Response(200,json={"message":reply,"done":True})
             with self.assertRaises(vision.ScreenError):
-                await vision.analyze(approved(),httpx.MockTransport(handler))
+                await vision.analyze(approved(),mock_ollama(handler, vision=True))

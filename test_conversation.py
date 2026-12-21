@@ -6,6 +6,7 @@ import json
 import unittest
 
 import httpx
+from privacy_test_fixtures import mock_ollama, synthetic_evidence
 from fastapi.testclient import TestClient
 
 from test_core import Isolated
@@ -18,6 +19,7 @@ from ultron_next.policy import Actor, require
 class ConversationTests(Isolated):
     def setUp(self):
         super().setUp()
+        self.enterContext(synthetic_evidence())
         self.calls = []
         self.response = "hello"
 
@@ -32,7 +34,7 @@ class ConversationTests(Isolated):
 
         cfg = replace(self.cfg, ollama_model="qwen3.5:9b", gemini_model="test",
                       gemini_key="test-only", cloud=True)
-        app = create_app(cfg, Gateway(cfg, httpx.MockTransport(fake)))
+        app = create_app(cfg, Gateway(cfg, mock_ollama(fake)))
         self.api = self.enterContext(TestClient(app, headers=self.headers))
 
     def ask(self, prompt, key=None, provider="ollama", **options):
@@ -139,8 +141,12 @@ class SerializationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(key, chats.threads)
 
 class LanguageChecks(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(synthetic_evidence())
+
     def test_wrong_script_declined(self):
-        model = Gateway(replace(self.cfg, ollama_model="test"), httpx.MockTransport(
+        model = Gateway(replace(self.cfg, ollama_model="test:local"), mock_ollama(
             lambda req: httpx.Response(200, json={"message":{"content":"தமிழ்"}})))
         with TestClient(create_app(self.cfg, model), headers=self.headers) as api:
             result = api.post("/v1/chat", json={"provider":"ollama","prompt":"hello","language":"tanglish"})

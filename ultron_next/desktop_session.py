@@ -97,6 +97,12 @@ class Session:
         self.post("backup_status",client.get("/v1/backups").raise_for_status().json())
         self.post("notes", (scope, rows))
 
+    def check_screen_dispatch(self, checks, scope, *, voice=False):
+        if self.closing.is_set() or (voice and self.stop_voice.is_set()):
+            raise screen_vision.ScreenError("Screen analysis cancelled.")
+        if not checks.local or checks.scope != scope:
+            raise screen_vision.ScreenError("Screen permission changed. Preview again.")
+
     def spoken_screen(self, client, checks, kind, text):
         """Wait for Tk without listening, then analyze the owner-approved selection."""
         from .speech import VoiceExit
@@ -121,7 +127,8 @@ class Session:
                 if not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]:
                     return "Local Ollama is unavailable.", False
                 preview.prepare_learning(client,checks.scope)
-                answer = asyncio.run(screen_vision.analyze(preview))
+                answer = asyncio.run(screen_vision.analyze(
+                    preview, dispatch_check=lambda: self.check_screen_dispatch(checks, request.scope, voice=True)))
                 if self.stop_voice.is_set() or self.closing.is_set():
                     raise VoiceExit()
                 if preview.cancel.is_set():
@@ -173,8 +180,10 @@ class Session:
                                 or not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]):
                             raise screen_vision.ScreenError("Screen analysis needs an idle local Ollama session.")
                         with checks.lock:
-                            preview.prepare_learning(client, checks.scope)
-                            answer = asyncio.run(screen_vision.analyze(preview))
+                            scope = checks.scope
+                            preview.prepare_learning(client, scope)
+                            answer = asyncio.run(screen_vision.analyze(
+                                preview, dispatch_check=lambda: self.check_screen_dispatch(checks, scope)))
                             checks.next_poll = monotonic() + 60
                         if not preview.cancel.is_set():
                             self.post("screen_reply",answer)
