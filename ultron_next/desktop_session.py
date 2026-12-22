@@ -2,7 +2,7 @@
 from queue import Queue, Empty
 import asyncio
 from . import screen_vision, voice_screen
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 
 import httpx
@@ -19,6 +19,35 @@ class Session:
         self.interrupt = Event()
         self.started = False
         self.drafting = Event()
+        self._discussion_lock = Lock()
+        self._discussion = None
+        self._discussion_synced = False
+
+    def sync_discussion(self, discussion, *, provider="ollama"):
+        with self._discussion_lock:
+            self._discussion_synced = True
+            if discussion is None:
+                self._discussion = None
+            else:
+                self._discussion = (
+                    getattr(discussion, "discussion_id", None),
+                    discussion["scope"],
+                    provider,
+                    discussion["expires"],
+                )
+
+    @property
+    def discussion_synced(self):
+        with self._discussion_lock:
+            return self._discussion_synced
+
+    def has_discussion(self, scope, *, provider="ollama", now=None):
+        current = monotonic() if now is None else now
+        with self._discussion_lock:
+            if self._discussion is None:
+                return False
+            _, active_scope, active_provider, expires = self._discussion
+            return active_provider == provider and active_scope == scope and current < expires
 
     def post(self, event, data):
         self.events.put((event, data))

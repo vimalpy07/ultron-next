@@ -16,6 +16,7 @@ from .awareness import Windows, bind
 from .policy import Actor, require
 from . import ollama_transport, screen_help, screen_compare
 from .response_reliability import validate_ollama_structured, validate_ollama_text, with_truncation_warning
+from .screen_discussion import FOLLOW_SECONDS, is_follow_up
 
 MODEL = "qwen3.5:4b"
 URL = ollama_transport.BASE_URL
@@ -222,6 +223,9 @@ class Comparison(Preview):
         self.expires = min(self.expires, self.deadline)
         self.previous = discussion["first"][:3000]
         self.current = ""
+        self.discussion_id = getattr(discussion, "discussion_id", None) or (
+            discussion.get("discussion_id") if isinstance(discussion, dict) else None
+        )
 
     def discard(self):
         super().discard()
@@ -234,25 +238,18 @@ class Comparison(Preview):
         super().prepare_learning(client, scope)
 
 
-FOLLOW_SECONDS = 300
-
-
 def follow_question(line):
     """Leave ordinary commands and unrelated conversation on the usual route."""
-    return bool(re.match(
-        r"^(?:(?:can|could|would) you )?(?:"
-        r"(?:give|show) (?:me )?(?:a |an )?(?:simpler |small |another |different |practical )*example|"
-        r"(?:explain|simplify|clarify|elaborate on) (?:it|that|this|step \d+|the (?:first|second|last) step)|"
-        r"(?:why|how|what|where|does|is|can|which)\b.*\b(?:here|that|it|this|they|those|these|step \d+)|"
-        r"(?:why|how so|what next|more detail|simpler please)(?=[?.! ]*$))\b", line, re.I))
+    return is_follow_up(line)
 
 
 class FollowUp:
     """One local, text-only request. No access to the capture or memory APIs."""
-    def __init__(self, scope, expires, context, question):
+    def __init__(self, scope, expires, context, question, *, discussion_id=None):
         validate_question(question)
         self.scope, self.expires = scope, expires
         self.context, self.question = context, question
+        self.discussion_id = discussion_id
         self.cancel = Event()
         self.image = None
 

@@ -12,6 +12,7 @@ from tkinter import messagebox, simpledialog, ttk
 from .desktop_session import Session
 from .screen_review import ScreenReview
 from . import screen_compare, voice_screen
+from .screen_discussion import ScreenDiscussion, is_follow_up
 from .screen_vision import Comparison, requested_mode, FollowUp, FOLLOW_SECONDS, ScreenError, follow_question
 from .documents import is_document
 from .windows_desktop import Tray, startup_path, startup
@@ -144,6 +145,8 @@ class Window:
         self.screen_button.pack(side="left")
         button(bar,"Interrupt",self.interrupt).pack(side="right")
         self.discussion = None
+        self.discussion_generation = 0
+        self.session.sync_discussion(None)
         self.follow_bar = tk.Frame(frame,bg=BG)
         button(self.follow_bar,"Ask follow-up",self.ask_follow).pack(side="left")
         button(self.follow_bar,"Check again",self.screen.compare).pack(side="left",padx=4)
@@ -286,6 +289,11 @@ class Window:
 
     def end_follow(self):
         self.discussion = None
+        if isinstance(getattr(self, "discussion_generation", None), int):
+            self.discussion_generation += 1
+        session = getattr(self, "session", None)
+        if session is not None and hasattr(session, "sync_discussion"):
+            session.sync_discussion(None)
         self.follow_bar.pack_forget()
         if self.screen.comparing is True and self.screen.waiting:
             self.screen.cancel("Screen discussion ended.")
@@ -293,17 +301,24 @@ class Window:
             self.screen.preview.discard()
 
     def remember_screen(self, answer):
-        if isinstance(self.screen.preview, Comparison):
-            if self.discussion and self.screen.preview.current:
-                self.discussion["first"] = self.screen.preview.current
-                self.discussion["last"] = answer[:1400]
+        preview = self.screen.preview
+        if isinstance(preview, Comparison):
+            if (isinstance(self.discussion, ScreenDiscussion) and preview.current
+                    and (preview.discussion_id is None or preview.discussion_id == self.discussion.discussion_id)):
+                self.discussion.record_comparison(preview.current, answer)
+                if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
+                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
             return
-        if isinstance(self.screen.preview, FollowUp):
-            if self.discussion:
-                self.discussion["last"] = self.screen.preview.question + "\n" + answer[:1400]
+        if isinstance(preview, FollowUp):
+            if (isinstance(self.discussion, ScreenDiscussion)
+                    and (preview.discussion_id is None or preview.discussion_id == self.discussion.discussion_id)):
+                self.discussion.record_followup(preview.question, answer)
+                if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
+                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
             return
-        self.discussion = dict(scope=self.data["scope"], expires=time.monotonic()+FOLLOW_SECONDS,
-                               first=answer[:3000], last="")
+        self.discussion = ScreenDiscussion.start(self.data["scope"], answer)
+        if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
+            self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
         self.follow_bar.pack(fill="x",side="bottom",before=self.chat,pady=4)
 
     def ask_follow(self):
@@ -315,13 +330,20 @@ class Window:
             return
         if self.busy or self.screen.waiting:
             return
-        if (not info or not self.screen.allowed() or info["scope"] != self.data["scope"]
-                or time.monotonic() >= info["expires"]):
+        active = (
+            isinstance(info, ScreenDiscussion)
+            and self.screen.allowed()
+            and info.is_active(self.data["scope"], self.data.get("provider", "ollama"))
+        )
+        if not active:
             self.end_follow()
             self.footer.configure(text="Ask about your screen again to start a new discussion.")
             return
         try:
-            request = FollowUp(info["scope"],info["expires"],info["first"]+"\n"+info["last"],line)
+            request = FollowUp(
+                info.scope, info.expires, info.context(), line, discussion_id=info.discussion_id,
+            )
+            request.generation = self.discussion_generation
         except ScreenError as exc:
             self.footer.configure(text=str(exc))
             return
@@ -341,7 +363,7 @@ class Window:
             self.screen.compare()
         elif line and not is_document(line) and (mode := requested_mode(line)):
             self.screen.start(mode)
-        elif line and self.discussion and not is_document(line) and follow_question(line):
+        elif line and self.discussion and not is_document(line) and is_follow_up(line):
             self.ask_follow()
         elif line and self.submit(line):
             self.say("You", "Document submitted for local review" if is_document(line) else line)
@@ -542,6 +564,8 @@ class Window:
         self.data=data
         if self.discussion and (data["scope"] != self.discussion["scope"] or data["provider"] != "ollama" or data["pending"]):
             self.end_follow()
+        elif previous and (previous["scope"], previous["provider"]) != (data["scope"], data["provider"]):
+            self.end_follow()
         self.busy=self.voice=False
         self.entry.configure(state="normal")
         self.deadline=data["deadline"]
@@ -588,7 +612,15 @@ class Window:
                 if self.screen.sent:
                     self.screen.finish()
         elif event=="screen_reply":
-            if self.screen.preview and not self.screen.preview.cancel.is_set():
+            preview = self.screen.preview
+            if (preview and not preview.cancel.is_set()
+                    and self.data.get("provider") == "ollama"
+                    and getattr(preview, "generation", self.discussion_generation) == self.discussion_generation):
+                if isinstance(preview, (FollowUp, Comparison)):
+                    if (not isinstance(self.discussion, ScreenDiscussion)
+                            or not self.discussion.is_active(self.data["scope"], self.data["provider"])
+                            or (getattr(preview, "discussion_id", None) not in (None, self.discussion.discussion_id))):
+                        return
                 self.say("ULTRON",value)
                 self.remember_screen(value)
                 self.log("Local screen answer received")

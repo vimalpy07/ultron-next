@@ -166,6 +166,8 @@ def run_voice(client, checks, sessions, language, style, audio=None, desktop=Non
                 active = False
                 print("Waiting for Hey Ultron.")
                 continue
+            if desktop and desktop.discussion_synced:
+                discussing = desktop.has_discussion(checks.scope)
             kind = voice_screen.route(text, discussing) if desktop else None
             if kind:
                 try:

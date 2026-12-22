@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from . import screen_help
 from . import screen_vision as vision
+from .screen_discussion import ScreenDiscussion
 
 
 MODES = {
@@ -56,7 +57,12 @@ class ScreenReview:
 
     def compare(self):
         info = self.app.discussion
-        if not info or info["scope"] != self.app.data["scope"] or monotonic() >= info["expires"]:
+        active = (
+            info.is_active(self.app.data["scope"], self.app.data.get("provider", "ollama"))
+            if isinstance(info, ScreenDiscussion)
+            else bool(info and info["scope"] == self.app.data["scope"] and monotonic() < info["expires"])
+        )
+        if not active:
             self.app.footer.configure(text="Start with a new screen explanation first.")
             return
         self.start("region", compare=True)
@@ -201,6 +207,7 @@ class ScreenReview:
                 self.preview = vision.Comparison(image_bytes,question,app.discussion)
             else:
                 self.preview = vision.Preview(image_bytes,question)
+            self.preview.generation = getattr(app, "discussion_generation", 0)
             app.restore()
             app.phase = "Review screen"
             top = self.dialog = tk.Toplevel(app.root,bg="#101923")

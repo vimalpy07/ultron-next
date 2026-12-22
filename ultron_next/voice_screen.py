@@ -4,6 +4,7 @@ from threading import Event
 from time import monotonic
 
 from . import screen_compare, screen_vision as vision
+from .screen_discussion import ScreenDiscussion, is_follow_up
 
 
 def route(text, discussing):
@@ -12,9 +13,7 @@ def route(text, discussing):
         return "compare"
     if vision.requested_mode(question):
         return "region"
-    if discussing and (vision.follow_question(question) or re.fullmatch(
-            r"(?:please )?(?:explain (?:more|again)|simpler please|say that again|"
-            r"what does that mean|give me another example)[?.!]*", question, re.I)):
+    if discussing and is_follow_up(question):
         return "follow"
     return None
 
@@ -49,13 +48,21 @@ def review(window, request):
                 or request.ready.is_set() or monotonic() >= request.deadline):
             return
         info = window.discussion
-        if request.kind in {"compare","follow"} and (
-                not info or info["scope"] != request.scope or monotonic() >= info["expires"]):
+        active = (
+            info.is_active(request.scope, window.data.get("provider", "ollama"))
+            if isinstance(info, ScreenDiscussion)
+            else bool(info and info["scope"] == request.scope and monotonic() < info["expires"])
+        )
+        if request.kind in {"compare", "follow"} and not active:
             request.failure = "Ask me to explain a screen selection first."
             return
         if request.kind == "follow":
-            preview = vision.FollowUp(info["scope"],info["expires"],
-                                      info["first"]+"\n"+info["last"],request.question)
+            context = info.context() if isinstance(info, ScreenDiscussion) else info["first"] + "\n" + info["last"]
+            discussion_id = getattr(info, "discussion_id", None)
+            preview = vision.FollowUp(
+                info["scope"], info["expires"], context, request.question, discussion_id=discussion_id,
+            )
+            preview.generation = getattr(window, "discussion_generation", 0)
             if request.resolve(preview):
                 screen.preview = preview
                 screen.sent = screen.waiting = True
