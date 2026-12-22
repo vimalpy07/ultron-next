@@ -56,7 +56,7 @@ class VoiceTests(Isolated):
             body = json.loads(req.content)
             self.calls.append(body)
             text = json.dumps({"steps":self.actions}) if "format" in body else "The answer is four."
-            return httpx.Response(200, json={"message":{"content":text}})
+            return httpx.Response(200, json={"done": True, "message": {"content": text}})
         cfg = replace(self.cfg, ollama_model="test:local")
         self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, mock_ollama(fake))),
                                                 headers=self.headers))

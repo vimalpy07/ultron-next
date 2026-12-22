@@ -1,6 +1,7 @@
 """Structured, display-only help for one approved image. No commands or tool calls."""
-import json
 import re
+
+from .inference_privacy import strict_json
 
 AUTO = "Auto"
 QUICK = "Quick answer"
@@ -96,7 +97,7 @@ def options(choice):
 
 def render(raw, choice):
     """Keep untrusted model responses out of the app's command and approval parsers."""
-    data = json.loads(raw)
+    data = strict_json(raw)
     if not isinstance(data,dict) or set(data) != {"readable","topic","visible","explanation","steps","check"}:
         raise ValueError("Unexpected fields")
     topic = data["topic"]

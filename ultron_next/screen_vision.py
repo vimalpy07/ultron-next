@@ -15,6 +15,7 @@ import httpx
 from .awareness import Windows, bind
 from .policy import Actor, require
 from . import ollama_transport, screen_help, screen_compare
+from .response_reliability import validate_ollama_structured, validate_ollama_text, with_truncation_warning
 
 MODEL = "qwen3.5:4b"
 URL = ollama_transport.BASE_URL
@@ -320,26 +321,30 @@ async def _ask(preview, transport, dispatch_check):
         if schema:
             body["format"] = schema
         data = await local.chat(body, operation="vision", before_send=before_send)
-        message = data["message"]
-        answer = message["content"]
-        if (message.get("tool_calls") or not isinstance(answer,str) or not answer.strip()
-                or len(answer)>8000 or data.get("done") is not True):
-            raise ScreenError("No usable visual answer. Try a clearer screen.")
         if schema:
-            if data.get("done_reason")=="length":
-                raise ScreenError("The explanation was cut short. Try a smaller region or Quick answer.")
+            try:
+                answer = validate_ollama_structured(data, max_chars=8000)
+            except ValueError as err:
+                if "Truncated" in str(err):
+                    raise ScreenError("The explanation was cut short. Try a smaller region or Quick answer.") from None
+                raise ScreenError("No usable visual answer. Try a clearer screen.") from None
+            truncated = False
             try:
                 if isinstance(preview, Comparison):
                     answer, current = screen_compare.render(answer, previous)
                 else:
-                    answer = screen_help.render(answer,preview._help)
-            except (ValueError,TypeError,RecursionError):
+                    answer = screen_help.render(answer, preview._help)
+            except (ValueError, TypeError, RecursionError):
                 raise ScreenError("I couldn't validate the explanation. Try a clearer region or Quick answer.") from None
+        else:
+            try:
+                answer, truncated = validate_ollama_text(data, max_chars=8000)
+            except ValueError:
+                raise ScreenError("No usable visual answer. Try a clearer screen.") from None
         answer = _redact_answer(answer)
         if not answer:
             raise ScreenError("The model returned no readable text.")
-        if data.get("done_reason")=="length":
-            answer += "\nThe answer was cut short."
+        answer = with_truncation_warning(answer, truncated)
         if isinstance(preview, Comparison):
             if preview.cancel.is_set() or monotonic() >= preview.deadline:
                 raise ScreenError("Screen discussion ended.")

@@ -4,8 +4,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 
-from .inference_privacy import strict_json
 from .ollama_privacy import GATE
+from .response_reliability import LIMITS, get_bounded_bytes, post_bounded_json
 
 
 BASE_URL = "http://127.0.0.1:11434/api/"
@@ -27,14 +27,15 @@ class OllamaSession:
     async def metadata(self, route):
         if route not in ("status", "tags"):
             raise ValueError("Unknown Ollama metadata route")
-        response = await self._client.get(BASE_URL + route, timeout=5)
-        response.raise_for_status()
-        return response.content
+        return await get_bounded_bytes(
+            self._client, BASE_URL + route, timeout=5, max_bytes=LIMITS[route],
+        )
 
     async def show(self, model, *, timeout=5):
-        response = await self._client.post(BASE_URL + "show", json={"model": model}, timeout=timeout)
-        response.raise_for_status()
-        return strict_json(response.content)
+        return await post_bounded_json(
+            self._client, BASE_URL + "show", json_body={"model": model},
+            timeout=timeout, max_bytes=LIMITS["show"],
+        )
 
     async def chat(self, body, *, operation, post_timeout=None, before_send=None):
         """Gate every inference, including calls made directly through the transport."""
@@ -42,11 +43,9 @@ class OllamaSession:
             await GATE.authorize(self, model=body.get("model"), operation=operation, check=before_send)
             if before_send is not None:
                 before_send()
-            pending = self._client.post(BASE_URL + "chat", json=body)
             # Memory selection has an additional wall-clock limit on the POST alone.
-            if post_timeout is None:
-                response = await pending
-            else:
-                response = await asyncio.wait_for(pending, post_timeout)
-            response.raise_for_status()
-            return response.json()
+            return await post_bounded_json(
+                self._client, BASE_URL + "chat", json_body=body,
+                max_bytes=LIMITS.get(operation, LIMITS["chat"]),
+                post_timeout=post_timeout,
+            )

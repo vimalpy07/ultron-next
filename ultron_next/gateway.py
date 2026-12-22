@@ -4,8 +4,17 @@ import json
 import re
 import httpx
 from . import ollama_transport
+from .inference_privacy import strict_json
 from .planning import Plan, RULES
 from .personality import instruction, LANGUAGES
+from .response_reliability import (
+    LIMITS,
+    post_bounded_json,
+    validate_gemini_text,
+    validate_ollama_structured,
+    validate_ollama_text,
+    with_truncation_warning,
+)
 
 
 class ProviderError(Exception):
@@ -33,10 +42,8 @@ class Gateway:
         try:
             async with ollama_transport.session(timeout=60, transport=self.transport) as local:
                 data = await local.chat(body, operation="planning")
-                text = data["message"]["content"]
-                if data.get("done_reason") == "length" or not isinstance(text, str) or len(text) > 12000:
-                    raise ValueError()
-                return Plan.model_validate_json(text)
+                text = validate_ollama_structured(data, max_chars=12000)
+                return Plan.model_validate(strict_json(text))
         except (asyncio.TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
             raise ProviderError("No valid local plan.") from None
 
@@ -69,7 +76,8 @@ class Gateway:
         try:
             async with ollama_transport.session(timeout=12, transport=self.transport) as local:
                 envelope = await local.chat(body, operation="memory", post_timeout=12)
-                data = json.loads(envelope["message"]["content"])
+                raw = validate_ollama_structured(envelope, max_chars=4096)
+                data = strict_json(raw)
                 ids = data["matches"]
                 if (set(data) != {"matches"} or not isinstance(ids,list) or len(ids)>3 or
                         any(type(i) is not int or not 0 <= i < len(records) for i in ids)):
@@ -119,18 +127,16 @@ class Gateway:
             if provider == "ollama":
                 async with ollama_transport.session(timeout=85, transport=self.transport) as local:
                     data = await local.chat(body, operation="conversation")
-                    text = data["message"]["content"]
+                    raw_text, truncated = validate_ollama_text(data, max_chars=12000)
+                    text = raw_text.strip()
             else:
-                async with httpx.AsyncClient(timeout=85, trust_env=False, transport=self.transport) as client:
-                    response = await client.post(url, json=body, headers=headers)
-                    response.raise_for_status()
-                    data = response.json()
-                    parts = data["candidates"][0]["content"]["parts"]
-                    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError()
-            if len(text) > 12000:
-                raise ValueError()
-            return text.strip()
+                async with httpx.AsyncClient(timeout=85, trust_env=False,
+                                             follow_redirects=False, transport=self.transport) as client:
+                    data = await post_bounded_json(
+                        client, url, json_body=body, headers=headers,
+                        max_bytes=LIMITS["gemini"], post_timeout=85,
+                    )
+                    text, truncated = validate_gemini_text(data, max_chars=12000)
+            return with_truncation_warning(text, truncated)
         except (asyncio.TimeoutError, httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
             raise ProviderError("No usable model response.") from None

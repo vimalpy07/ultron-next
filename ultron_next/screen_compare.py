@@ -1,7 +1,7 @@
 """Compare one new selection against a short, untrusted text observation."""
-import json
 import re
 
+from .inference_privacy import strict_json
 from .screen_help import setup_advice
 
 
@@ -37,7 +37,7 @@ def http_code(text):
 
 
 def render(raw, previous):
-    data = json.loads(raw)
+    data = strict_json(raw)
     if (not isinstance(data,dict) or set(data) != set(SCHEMA["required"])
             or any(not isinstance(v,str) or len(v)>700 for v in data.values())
             or data["status"] not in LABELS):

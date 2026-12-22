@@ -36,7 +36,7 @@ class Plans(Isolated):
             body = json.loads(request.content)
             self.calls.append((request.url.host, body))
             reply = json.dumps({"steps": self.actions}) if "format" in body else "Take a short break"
-            return httpx.Response(200, json={"message": {"content": reply}})
+            return httpx.Response(200, json={"done": True, "message": {"content": reply}})
 
         cfg = replace(self.cfg, ollama_model="qwen3.5:9b")
         gateway = Gateway(cfg, mock_ollama(fake))

@@ -28,9 +28,9 @@ class ConversationTests(Isolated):
             if self.response is None:
                 return httpx.Response(500)
             if req.url.host == "127.0.0.1":
-                return httpx.Response(200, json={"message": {"content": self.response}})
+                return httpx.Response(200, json={"done": True, "message": {"content": self.response}})
             parts = [{"text": "internal", "thought": True}, {"text": self.response}]
-            return httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]})
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": parts}}]})
 
         cfg = replace(self.cfg, ollama_model="qwen3.5:9b", gemini_model="test",
                       gemini_key="test-only", cloud=True)
@@ -147,7 +147,7 @@ class LanguageChecks(Isolated):
 
     def test_wrong_script_declined(self):
         model = Gateway(replace(self.cfg, ollama_model="test:local"), mock_ollama(
-            lambda req: httpx.Response(200, json={"message":{"content":"தமிழ்"}})))
+            lambda req: httpx.Response(200, json={"done": True, "message": {"content": "தமிழ்"}})))
         with TestClient(create_app(self.cfg, model), headers=self.headers) as api:
             result = api.post("/v1/chat", json={"provider":"ollama","prompt":"hello","language":"tanglish"})
             self.assertEqual(result.status_code, 502)

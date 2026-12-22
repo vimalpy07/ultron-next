@@ -82,7 +82,7 @@ class ModelContracts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("think", json.loads(self.calls[0].content))
 
     async def test_cloud_separate(self):
-        self.payload = {"candidates": [{"content": {"parts": [
+        self.payload = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
             {"thought": True, "text": "hidden"}, {"text": "reply"}]}}]}
         result = await self.gateway.ask("gemini", "example",
                                         notes=[{"kind": "fact", "text": "demo note"}])
@@ -97,7 +97,7 @@ class ModelContracts(unittest.IsolatedAsyncioTestCase):
         with patch.object(asyncio, "wait_for", wraps=asyncio.wait_for) as wait:
             await self.gateway.related("example", self.rows)
             self.assertEqual(wait.await_args.args[1], 12)
-            self.assertEqual(wait.await_args.args[0].__qualname__, "AsyncClient.post")
+            self.assertEqual(wait.await_args.args[0].__qualname__, "_stream_post_json")
 
     async def test_invalid_indexes(self):
         for ids in ([True], [-1], [2], [0, 1, 0, 1]):
@@ -108,15 +108,17 @@ class ModelContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.gateway.related("example", []), [])
         self.assertFalse(self.calls)
 
-    async def test_legacy_completion_handling(self):
+    async def test_incomplete_completion_rejected(self):
         for done in ({}, {"done": False}):
             message = {"content": "reply"}
             self.payload = dict(done, message=message)
-            self.assertEqual(await self.gateway.ask("ollama", "example"), "reply")
+            with self.assertRaises(ProviderError):
+                await self.gateway.ask("ollama", "example")
             message["content"] = '{"steps":[]}'
-            self.assertEqual((await self.gateway.interpret("example")).steps, [])
+            with self.assertRaises(ProviderError):
+                await self.gateway.interpret("example")
             message["content"] = '{"matches":[0]}'
-            self.assertEqual(await self.gateway.related("example", self.rows), self.rows[:1])
+            self.assertEqual(await self.gateway.related("example", self.rows), [])
             with self.assertRaises(vision.ScreenError):
                 await self.visual()
 

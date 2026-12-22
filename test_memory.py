@@ -42,8 +42,8 @@ class Memory(Isolated):
         self.calls = []
         def fake(req):
             self.calls.append(req.content.decode())
-            return httpx.Response(200, json={"message": {"content": "reply"},
-                "candidates": [{"content": {"parts": [{"text": "reply"}]}}]})
+            return httpx.Response(200, json={"done": True, "message": {"content": "reply"},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "reply"}]}}]})
         cfg = replace(self.cfg, ollama_model="test:local", gemini_model="test", gemini_key="fake", cloud=True)
         self.api = self.enterContext(TestClient(create_app(cfg, Gateway(cfg, mock_ollama(fake))),
                                                 headers=self.headers))

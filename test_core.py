@@ -174,9 +174,9 @@ class ApiTests(Isolated):
         def fake(req):
             seen.append(req.url.host)
             if req.url.host == "127.0.0.1":
-                return httpx.Response(200, json={"message": {"content": "local"}})
+                return httpx.Response(200, json={"done": True, "message": {"content": "local"}})
             self.assertNotIn("test-key", str(req.url))
-            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "cloud"}]}}]})
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "cloud"}]}}]})
         cfg = replace(self.cfg, cloud=True, gemini_key="test-key", gemini_model="test", ollama_model="test:local")
         model = Gateway(cfg, mock_ollama(fake))
         self.assertEqual(asyncio.run(model.ask("ollama", "test")), "local")

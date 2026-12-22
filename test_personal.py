@@ -205,8 +205,8 @@ class Ranking(Isolated):
                 answer=json.dumps({"matches":self.matches})
             else:
                 answer="reply"
-            return httpx.Response(200,json={"message":{"content":answer},
-                "candidates":[{"content":{"parts":[{"text":"cloud"}]}}]})
+            return httpx.Response(200, json={"done": True, "message": {"content": answer},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "cloud"}]}}]})
         cfg=replace(self.cfg,ollama_model="test:local",cloud=True,gemini_key="fake",gemini_model="test")
         self.api=self.enterContext(TestClient(create_app(cfg,Gateway(cfg,mock_ollama(fake))),headers=self.headers))
         for scope,text in [("personal","I practise violin."),("project/demo","private project")]:
