@@ -63,4 +63,6 @@ Before each request to Ollama, the app checks that the program and the model fil
 
 ## Licence
 
-No licence has been chosen yet, so all rights are reserved.
+[MIT](LICENSE). Python packages, Ollama and the models are separate downloads with their own licences. The two Qwen models are Apache 2.0.
+
+A personal project, not affiliated with or endorsed by Marvel, Ollama or Qwen.
