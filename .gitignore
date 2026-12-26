@@ -108,3 +108,8 @@ models/
 *.bin
 *.exe
 *.dll
+
+# Pictures and documents of the project itself
+!/docs/images/
+!/docs/images/*.png
+!/docs/*.md
