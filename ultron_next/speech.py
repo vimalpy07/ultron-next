@@ -9,6 +9,11 @@ import threading
 import time
 
 
+TERMINATE_WAIT = 2.0
+KILL_WAIT = 1.0
+READER_JOIN_WAIT = 1.0
+
+
 class SpeechError(Exception):
     pass
 
@@ -37,12 +42,21 @@ def receive(stream, replies):
 class Speech:
     def __init__(self, key=keyboard):
         self.process = None
+        self.reader = None
         self.key = key
         self.whisper = None
+        self._close_lock = threading.Lock()
+        self._pipes = []
+        self.cleanup_ok = True
 
     def open(self):
         if os.name != "nt":
             raise SpeechError("Voice requires Windows.")
+        if self.process is not None or self.reader is not None:
+            if not self.close():
+                raise SpeechError("Previous speech process is still stopping.")
+        self._pipes = []
+        self.cleanup_ok = True
         binary = Path(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         self.process = subprocess.Popen(
             [str(binary), "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_suffix(".ps1"))],
@@ -68,14 +82,87 @@ class Speech:
         raise SpeechError(f"Missing Windows speech component for {code}.")
 
     def close(self):
-        proc, self.process = self.process, None
-        if proc:
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait(timeout=5)
-            proc.stdin.close()
-            self.reader.join(timeout=2)
-            proc.stdout.close()
+        """Stop the helper and reader with bounded waits. Safe to call again."""
+        with self._close_lock:
+            ok = True
+            proc = self.process
+            reader = self.reader
+            alive = False
+            if proc is not None:
+                try:
+                    alive = proc.poll() is None
+                except Exception:
+                    alive = True
+                if alive:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        ok = False
+                    try:
+                        proc.wait(timeout=TERMINATE_WAIT)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            ok = False
+                        try:
+                            proc.wait(timeout=KILL_WAIT)
+                        except subprocess.TimeoutExpired:
+                            ok = False
+                        except Exception:
+                            ok = False
+                    except Exception:
+                        ok = False
+                else:
+                    try:
+                        proc.wait(timeout=0)
+                    except Exception:
+                        pass
+                try:
+                    alive = proc.poll() is None
+                except Exception:
+                    alive = True
+                if alive:
+                    ok = False
+                elif self.process is proc:
+                    self.process = None
+            streams = []
+            if proc is not None:
+                for name in ("stdin", "stdout", "stderr"):
+                    stream = getattr(proc, name, None)
+                    if stream is not None and stream not in streams:
+                        streams.append(stream)
+            for stream in self._pipes:
+                if stream not in streams:
+                    streams.append(stream)
+            remaining = []
+            for stream in streams:
+                if getattr(stream, "closed", False):
+                    continue
+                try:
+                    stream.close()
+                except Exception:
+                    ok = False
+                    remaining.append(stream)
+            self._pipes = remaining
+            if reader is not None:
+                if reader is threading.current_thread():
+                    ok = False
+                else:
+                    try:
+                        reader.join(timeout=READER_JOIN_WAIT)
+                    except Exception:
+                        ok = False
+                    try:
+                        still_alive = reader.is_alive()
+                    except Exception:
+                        still_alive = True
+                    if still_alive:
+                        ok = False
+                    elif self.reader is reader:
+                        self.reader = None
+            self.cleanup_ok = ok
+            return ok
 
     def wait(self, timeout, speaking=False):
         deadline = time.monotonic() + timeout
@@ -84,7 +171,8 @@ class Speech:
             if key == "\x1b":
                 raise VoiceExit()
             if speaking and key == " ":
-                self.close()
+                if not self.close():
+                    raise SpeechError("Windows speech did not stop cleanly. Close and restart voice.")
                 self.open()
                 return {"interrupted": True}
             try:

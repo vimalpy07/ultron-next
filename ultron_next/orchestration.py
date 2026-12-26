@@ -109,6 +109,7 @@ class Coordinator:
         except ValidationError:
             print("For planning, omit sensitive information and use 500 characters or fewer.")
             return None
+        scope, local = checks.scope, checks.local
         print("Checking the request with local Ollama...")
         try:
             response = client.post("/v1/interpret", json={"prompt": line}, timeout=70)
@@ -117,6 +118,9 @@ class Coordinator:
             plan = Plan.model_validate(response.json())
         except (httpx.HTTPError, ValueError):
             print("I could not validate a local plan. Nothing ran. Try one short request at a time.")
+            return None
+        if not local or not checks.local or checks.scope != scope:
+            print("Notebook or provider changed. Nothing ran.")
             return None
         if not plan.steps or all(s.action == "advice" for s in plan.steps):
             return line

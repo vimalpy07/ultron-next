@@ -1,4 +1,5 @@
 """Run a local owner console with a private ephemeral API token. Cloud chat requires explicit selection."""
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import os
 import re
@@ -27,7 +28,10 @@ from ultron_next.personality import LANGUAGES, STYLES
 
 class CheckIns:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._poll_lock = threading.Lock()
+        self._working = 0
+        self.processing = threading.Event()
         self.context = Awareness()
         self.scope = "personal"
         self.local = True
@@ -40,69 +44,114 @@ class CheckIns:
         self.drafting = threading.Event()
         self.notice = threading.Event()
         self.due = threading.Event()
+        self._context_version = 0
         self.next_poll = time.monotonic() + 10
 
+    @contextmanager
+    def working(self):
+        """Mark shared state busy without holding the lock across slow I/O."""
+        with self.lock:
+            self._working += 1
+            self.processing.set()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._working -= 1
+                if self._working == 0:
+                    self.processing.clear()
+
     def clear_context(self):
-        self.selection = None
-        self.reply_until = 0
-        self.daily_question = ""
-        self.notice.clear()
+        with self.lock:
+            self._context_version += 1
+            self.selection = None
+            self.reply_until = 0
+            self.daily_question = ""
+            self.notice.clear()
 
     def interpret_reply(self, line):
-        if not self.local or time.monotonic() >= self.reply_until:
+        with self.lock:
+            if not self.local or time.monotonic() >= self.reply_until:
+                return None
+            action = checkin_context.reply(line)
+            if self.selection:
+                return action
+            if self.daily_question and action in {"pause","morning","afternoon","evening"}:
+                return action
             return None
-        action = checkin_context.reply(line)
-        if self.selection:
-            return action
-        if self.daily_question and action in {"pause","morning","afternoon","evening"}:
-            return action
-        return None
 
     def poll(self, client, preview=False):
-        if not self.local:
+        if not self._poll_lock.acquire(blocking=preview):
             return
-        now = time.monotonic()
-        if not preview:
-            due = now >= self.next_poll
-            self.context.refresh(force=due)
-            if not due:
-                return
-            if now < self.reply_until or self.drafting.is_set() or not self.context.allows():
-                self.next_poll = now + 15
-                return
-        self.next_poll = now + 60
-        note = client.post("/v1/initiative/check", json=dict(scope=self.scope, preview=preview)
-                           ).raise_for_status().json()
-        if note or preview:
-            self.clear_context()
-        if note:
-            self.reply_until = time.monotonic() + 600
-        if note and note["kind"] == "conversation":
-            self.daily_question = note["question"]
-            self.selection = None
-            self.notice.clear()
-            print("\nULTRON [daily] " + note["question"], end="\n" if preview else "\n> ", flush=True)
-        elif note:
-            self.selection = {k: note[k] for k in ("id", "updated")}
-            self.revision = note["revision"]
-            if not preview:
-                self.notice.set()
-            question = checkin_context.question(note, self.owner, self.style == "focused")
-            print(f"\nULTRON [{note['kind']}] {question}",
-                  end="\n" if preview else "\n> ", flush=True)
-        elif preview:
-            self.clear_context()
-            print("No available follow-ups here. Try 'My goal is to build a small app'.")
+        try:
+            with self.lock:
+                if not self.local:
+                    return
+                now = time.monotonic()
+                if not preview:
+                    if self.processing.is_set():
+                        return
+                    due = now >= self.next_poll
+                    self.context.refresh(force=due)
+                    if not due:
+                        return
+                    if now < self.reply_until or self.drafting.is_set() or not self.context.allows():
+                        self.next_poll = now + 15
+                        return
+                scope, owner, style = self.scope, self.owner, self.style
+                version = self._context_version
+            note = client.post("/v1/initiative/check", json=dict(scope=scope, preview=preview)
+                               ).raise_for_status().json()
+            message = end = None
+            with self.lock:
+                if not self.local or self.scope != scope or self._context_version != version:
+                    return
+                self.next_poll = now + 60
+                if note or preview:
+                    self.clear_context()
+                if note:
+                    self.reply_until = time.monotonic() + 600
+                if note and note["kind"] == "conversation":
+                    self.daily_question = note["question"]
+                    self.selection = None
+                    self.notice.clear()
+                    message = "\nULTRON [daily] " + note["question"]
+                    end = "\n" if preview else "\n> "
+                elif note:
+                    self.selection = {k: note[k] for k in ("id", "updated")}
+                    self.revision = note["revision"]
+                    if not preview:
+                        self.notice.set()
+                    question = checkin_context.question(note, owner, style == "focused")
+                    message = f"\nULTRON [{note['kind']}] {question}"
+                    end = "\n" if preview else "\n> "
+                elif preview:
+                    self.clear_context()
+                    message = "No available follow-ups here. Try 'My goal is to build a small app'."
+            if message is not None:
+                if end is None:
+                    print(message)
+                else:
+                    print(message, end=end, flush=True)
+        finally:
+            self._poll_lock.release()
 
     def respond(self, client, action):
-        if self.local and action == "pause":
+        with self.lock:
+            local, scope = self.local, self.scope
+            selection = dict(self.selection) if self.selection else None
+            revision = self.revision
+            version = self._context_version
+        if local and action == "pause":
             client.put("/v1/initiative", json={"action":"snooze"}).raise_for_status()
-            self.clear_context()
+            with self.lock:
+                if self.local == local and self.scope == scope:
+                    self.clear_context()
             return "Sure, I'll hold automatic check-ins for at least an hour."
-        if not self.local or not self.selection:
+        if not local or not selection:
             return "Choose a local check-in first."
         result = client.post("/v1/initiative/feedback", json=dict(
-            scope=self.scope, **self.selection, revision=self.revision, action=action))
+            scope=scope, **selection, revision=revision, action=action))
         if result.status_code == 409:
             message = "That check-in changed. Choose Check in again."
         else:
@@ -114,7 +163,14 @@ class CheckIns:
                 message += " You've skipped two suggestions. I'll give you two quiet days."
             if action == "tomorrow" and not state["enabled"]:
                 message += " Automatic check-ins are off. Say 'enable check-ins' to receive it."
-        self.clear_context()
+        with self.lock:
+            current = dict(self.selection) if self.selection else None
+            if (self.local == local and self.scope == scope
+                    and current == selection and self.revision == revision
+                    and self._context_version == version):
+                self.clear_context()
+            else:
+                return "The notebook or check-in changed. Nothing was updated."
         return message
 
 
@@ -154,12 +210,9 @@ def listen(client, stop, after, checks, desktop=None):
                 text = "".join(ch if ch.isprintable() else " " for ch in event["message"])
                 print(f"\nULTRON: {text}\n> ", end="", flush=True)
                 after = event["id"]
-                checks.due.set()
-            if checks.lock.acquire(blocking=False):
-                try:
-                    checks.poll(client)
-                finally:
-                    checks.lock.release()
+                with checks.lock:
+                    checks.due.set()
+            checks.poll(client)
         except httpx.HTTPError:
             stop.wait(2)
 
@@ -270,16 +323,20 @@ def run(client, desktop=None):
                 chosen = line.casefold().split()[-1]
                 if chosen not in {"english", "tamil", "tanglish"}:
                     chosen = language
-                checks.notice.clear()
-                checks.due.clear()
+                with checks.lock:
+                    checks.notice.clear()
+                    checks.due.clear()
                 if desktop is None:
                     run_voice(client, checks, sessions, chosen, style)
                 else:
                     run_voice(client, checks, sessions, chosen, style, Speech(key=desktop.key), desktop=desktop)
                 continue
             # Suppress automatic prompts while handling a command or waiting for a reply.
-            with checks.lock:
-                checks.next_poll = time.monotonic() + 60
+            # The processing guard replaces the old lock span so model and screen I/O
+            # never runs while shared state is locked.
+            with checks.working():
+                with checks.lock:
+                    checks.next_poll = time.monotonic() + 60
                 if not line:
                     continue
                 original = line
@@ -381,8 +438,9 @@ def run(client, desktop=None):
                         print("Use a short project name with letters, numbers, - or _")
                         continue
                     scope = "personal" if command == "/personal" else "project/" + rest.lower()
-                    checks.scope = scope
-                    checks.clear_context()
+                    with checks.lock:
+                        checks.scope = scope
+                        checks.clear_context()
                     print("Current notebook:", scope)
                     continue
                 if command in {"/remember", "/memories", "/recall", "/correct", "/forget"}:
@@ -407,15 +465,17 @@ def run(client, desktop=None):
                             language = value
                         else:
                             style = value
-                            checks.style = style
+                            with checks.lock:
+                                checks.style = style
                         print("Saved for future sessions. Environment settings take priority at startup.")
                     elif command == "/provider" and value in {"ollama", "gemini"}:
                         if not client.get("/health").json()["providers_configured"][value]:
                             print("Provider disabled. Chat remains on", provider)
                             continue
                         provider = value
-                        checks.local = provider == "ollama"
-                        checks.clear_context()
+                        with checks.lock:
+                            checks.local = provider == "ollama"
+                            checks.clear_context()
                         if provider == "gemini":
                             checks.context.enable(False)
                             print("Windows observation off. Re-enable manually after returning to local chat.")
@@ -469,14 +529,42 @@ def run(client, desktop=None):
                         "provider": provider, "scope": scope, "prompt": line, "selection": selection, "conversation_id": sessions.get((provider, scope)),
                         "style": style, "language": language,
                     }
+                    def stale():
+                        with checks.lock:
+                            changed = checks.scope != scope or checks.local != (provider == "ollama")
+                        closing = desktop is not None and desktop.closing.is_set()
+                        return changed, closing
+                    changed, closing = stale()
+                    if changed or closing:
+                        if not closing:
+                            print("Notebook or provider changed. That reply was discarded.")
+                        if closing:
+                            break
+                        continue
                     result = client.post("/v1/chat", timeout=95, json=payload)
+                    changed, closing = stale()
+                    if changed or closing:
+                        if not closing:
+                            print("Notebook or provider changed. That reply was discarded.")
+                        if closing:
+                            break
+                        continue
                     # This specific lookup failure happens before generation or persistence.
                     if (provider == "ollama" and payload["conversation_id"] and result.status_code == 409
                             and result.json().get("detail") == "Conversation ended. Start a new chat."):
                         sessions.pop((provider, scope), None)
                         payload["conversation_id"] = None
                         result = client.post("/v1/chat", timeout=95, json=payload)
-                    checks.next_poll = time.monotonic() + 60
+                        changed, closing = stale()
+                        if changed or closing:
+                            if not closing:
+                                print("Notebook or provider changed. That reply was discarded.")
+                            if closing:
+                                break
+                            continue
+                    with checks.lock:
+                        if checks.scope == scope and checks.local == (provider == "ollama"):
+                            checks.next_poll = time.monotonic() + 60
                     data = result.json()
                     if result.is_success:
                         sessions[provider, scope] = data["conversation_id"]

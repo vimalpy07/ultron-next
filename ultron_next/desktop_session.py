@@ -22,10 +22,13 @@ class Session:
         self._discussion_lock = Lock()
         self._discussion = None
         self._discussion_synced = False
+        self._discussion_generation = 0
 
-    def sync_discussion(self, discussion, *, provider="ollama"):
+    def sync_discussion(self, discussion, *, provider="ollama", generation=None):
         with self._discussion_lock:
             self._discussion_synced = True
+            if isinstance(generation, int):
+                self._discussion_generation = generation
             if discussion is None:
                 self._discussion = None
             else:
@@ -41,9 +44,16 @@ class Session:
         with self._discussion_lock:
             return self._discussion_synced
 
-    def has_discussion(self, scope, *, provider="ollama", now=None):
+    @property
+    def discussion_generation(self):
+        with self._discussion_lock:
+            return self._discussion_generation
+
+    def has_discussion(self, scope, *, provider="ollama", now=None, generation=None):
         current = monotonic() if now is None else now
         with self._discussion_lock:
+            if isinstance(generation, int) and self._discussion_generation != generation:
+                return False
             if self._discussion is None:
                 return False
             _, active_scope, active_provider, expires = self._discussion
@@ -88,8 +98,9 @@ class Session:
 
     def notebook(self, client, checks, job):
         op, scope, *args = job
-        if scope != checks.scope:
-            raise ValueError()
+        with checks.lock:
+            if scope != checks.scope:
+                raise ValueError()
         path = "/v1/memories"
         if op == "backup":
             action = args[0]
@@ -113,12 +124,19 @@ class Session:
                              json=dict(scope=scope, text=value)).raise_for_status()
             else:
                 client.delete(url, params={"expected":note["updated"], "scope":scope}).raise_for_status()
-            checks.clear_context()
-            self.post("clear", None)
+            with checks.lock:
+                unchanged = checks.scope == scope
+                if unchanged:
+                    checks.clear_context()
+            if unchanged:
+                self.post("clear", None)
         elif op not in {"list","search","review"}:
             raise ValueError()
         if op in {"add","edit","forget"}:
-            self.post("message", {"edit":"Note updated.", "add":"Note saved.", "forget":"Note forgotten."}[op])
+            with checks.lock:
+                unchanged = checks.scope == scope
+            if unchanged:
+                self.post("message", {"edit":"Note updated.", "add":"Note saved.", "forget":"Note forgotten."}[op])
         query = args[0] if op == "search" else ""
         rows = client.post(path+"/explore",json=dict(scope=scope,query=query),timeout=20).raise_for_status().json()
         if op == "review":
@@ -126,18 +144,41 @@ class Session:
         self.post("backup_status",client.get("/v1/backups").raise_for_status().json())
         self.post("notes", (scope, rows))
 
-    def check_screen_dispatch(self, checks, scope, *, voice=False):
+    def screen_block_reason(self, checks, scope, *, voice=False, generation=None):
         if self.closing.is_set() or (voice and self.stop_voice.is_set()):
+            return "cancelled"
+        with checks.lock:
+            if not checks.local or checks.scope != scope:
+                return "permission"
+        if isinstance(generation, int) and self.discussion_generation != generation:
+            return "discussion"
+        return None
+
+    @staticmethod
+    def _screen_block_message(reason):
+        if reason == "permission":
+            return "Screen permission changed. Preview again."
+        if reason == "discussion":
+            return "Screen discussion ended. Ask about the screen again."
+        return "Screen analysis cancelled."
+
+    def check_screen_dispatch(self, checks, scope, *, voice=False, generation=None):
+        reason = self.screen_block_reason(checks, scope, voice=voice, generation=generation)
+        if reason == "cancelled":
             raise screen_vision.ScreenError("Screen analysis cancelled.")
-        if not checks.local or checks.scope != scope:
+        if reason == "permission":
             raise screen_vision.ScreenError("Screen permission changed. Preview again.")
+        if reason == "discussion":
+            raise screen_vision.ScreenError("Screen discussion ended. Preview again.")
 
     def spoken_screen(self, client, checks, kind, text):
         """Wait for Tk without listening, then analyze the owner-approved selection."""
         from .speech import VoiceExit
-        if not checks.local or self.stop_voice.is_set() or self.closing.is_set():
+        with checks.lock:
+            local, scope = checks.local, checks.scope
+        if not local or self.stop_voice.is_set() or self.closing.is_set():
             raise VoiceExit()
-        request = voice_screen.Request(kind,text,checks.scope)
+        request = voice_screen.Request(kind,text,scope)
         self.post("voice_screen", request)
         try:
             while not request.ready.wait(.05):
@@ -148,20 +189,46 @@ class Session:
             preview = request.preview
             if not preview:
                 return request.failure, False
-            if (self.stop_voice.is_set() or self.closing.is_set() or not checks.local
-                    or checks.scope != request.scope or preview.cancel.is_set()):
-                preview.discard()
-                raise VoiceExit()
+            generation = getattr(preview, "generation", None)
             try:
+                reason = self.screen_block_reason(checks, request.scope, voice=True, generation=generation)
+                if reason == "cancelled":
+                    preview.discard()
+                    raise VoiceExit()
+                if reason or preview.cancel.is_set():
+                    preview.discard()
+                    return ("Screen analysis cancelled." if preview.cancel.is_set()
+                            else self._screen_block_message(reason)), False
                 if not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]:
                     return "Local Ollama is unavailable.", False
-                preview.prepare_learning(client,checks.scope)
+                reason = self.screen_block_reason(checks, request.scope, voice=True, generation=generation)
+                if reason == "cancelled":
+                    preview.discard()
+                    raise VoiceExit()
+                if reason or preview.cancel.is_set():
+                    preview.discard()
+                    return ("Screen analysis cancelled." if preview.cancel.is_set()
+                            else self._screen_block_message(reason)), False
+                preview.prepare_learning(client, request.scope)
+                reason = self.screen_block_reason(checks, request.scope, voice=True, generation=generation)
+                if reason == "cancelled":
+                    preview.discard()
+                    raise VoiceExit()
+                if reason or preview.cancel.is_set():
+                    preview.discard()
+                    return ("Screen analysis cancelled." if preview.cancel.is_set()
+                            else self._screen_block_message(reason)), False
                 answer = asyncio.run(screen_vision.analyze(
-                    preview, dispatch_check=lambda: self.check_screen_dispatch(checks, request.scope, voice=True)))
-                if self.stop_voice.is_set() or self.closing.is_set():
+                    preview, dispatch_check=lambda: self.check_screen_dispatch(
+                        checks, request.scope, voice=True, generation=generation)))
+                reason = self.screen_block_reason(checks, request.scope, voice=True, generation=generation)
+                if reason == "cancelled":
                     raise VoiceExit()
                 if preview.cancel.is_set():
                     return "Screen analysis cancelled.", False
+                if reason:
+                    preview.discard()
+                    return self._screen_block_message(reason), False
                 self.post("screen_reply",answer)
                 return voice_screen.speakable(answer), True
             except screen_vision.ScreenError as exc:
@@ -205,16 +272,33 @@ class Session:
                 if item[0] == "screen":
                     preview = item[1]
                     try:
-                        if (not checks.local or provider != "ollama" or dialogue.pending or coordinator.steps
-                                or not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]):
-                            raise screen_vision.ScreenError("Screen analysis needs an idle local Ollama session.")
                         with checks.lock:
                             scope = checks.scope
-                            preview.prepare_learning(client, scope)
-                            answer = asyncio.run(screen_vision.analyze(
-                                preview, dispatch_check=lambda: self.check_screen_dispatch(checks, scope)))
-                            checks.next_poll = monotonic() + 60
-                        if not preview.cancel.is_set():
+                            allowed = checks.local
+                        generation = getattr(preview, "generation", None)
+                        if (not allowed or provider != "ollama" or dialogue.pending or coordinator.steps
+                                or preview.cancel.is_set()
+                                or not client.get("/health").raise_for_status().json()["providers_configured"]["ollama"]):
+                            raise screen_vision.ScreenError("Screen analysis needs an idle local Ollama session.")
+                        reason = self.screen_block_reason(checks, scope, generation=generation)
+                        if reason:
+                            raise screen_vision.ScreenError(self._screen_block_message(reason))
+                        preview.prepare_learning(client, scope)
+                        reason = self.screen_block_reason(checks, scope, generation=generation)
+                        if reason:
+                            raise screen_vision.ScreenError(self._screen_block_message(reason))
+                        answer = asyncio.run(screen_vision.analyze(
+                            preview, dispatch_check=lambda: self.check_screen_dispatch(
+                                checks, scope, generation=generation)))
+                        reason = self.screen_block_reason(checks, scope, generation=generation)
+                        if reason:
+                            raise screen_vision.ScreenError(self._screen_block_message(reason))
+                        if preview.cancel.is_set():
+                            self.post("message","Screen analysis cancelled.")
+                        else:
+                            with checks.lock:
+                                if checks.scope == scope and checks.local:
+                                    checks.next_poll = monotonic() + 60
                             self.post("screen_reply",answer)
                     except screen_vision.ScreenError as exc:
                         self.post("message",str(exc))
@@ -233,8 +317,7 @@ class Session:
                     self.post("message", "Finish or cancel the pending request before editing notes.")
                     continue
                 try:
-                    with checks.lock:
-                        self.notebook(client, checks, item)
+                    self.notebook(client, checks, item)
                 except (httpx.HTTPError, ValueError, KeyError):
                     self.post("message", "Note operation unconfirmed. Refresh and check the current note.")
                 continue

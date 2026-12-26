@@ -40,9 +40,14 @@ class OllamaSession:
     async def chat(self, body, *, operation, post_timeout=None, before_send=None):
         """Gate every inference, including calls made directly through the transport."""
         async with asyncio.timeout(post_timeout if post_timeout is not None else self._timeout):
-            await GATE.authorize(self, model=body.get("model"), operation=operation, check=before_send)
+            generation = await GATE.authorize(
+                self, model=body.get("model"), operation=operation, check=before_send)
             if before_send is not None:
                 before_send()
+            # Recheck right before dispatch so a concurrent invalidation wins.
+            recheck = getattr(GATE, "recheck", None)
+            if type(generation) is int and callable(recheck):
+                recheck(generation)
             # Memory selection has an additional wall-clock limit on the POST alone.
             return await post_bounded_json(
                 self._client, BASE_URL + "chat", json_body=body,

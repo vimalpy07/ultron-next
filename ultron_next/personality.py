@@ -44,6 +44,7 @@ class Thread:
     scope: str = "personal"
     busy: bool = False
     updated: float = field(default_factory=monotonic)
+    owner: object = None
 
     def history(self):
         selected = []
@@ -117,8 +118,12 @@ class Conversations:
                 raise ConversationError("Conversation limit reached. Close a chat first.")
             key = uuid4().hex
             thread = self.threads[key] = Thread(item.provider, scope=item.scope)
+        token = object()
         thread.busy = True
+        thread.owner = token
         try:
+            def current():
+                return self.threads.get(key) is thread and thread.owner is token
             language = reply_language(item.language, item.prompt)
             notes = []
             reply = None
@@ -187,18 +192,24 @@ class Conversations:
                 item.language == "tamil" and not tamil and re.search("[A-Za-z]", reply)
             ):
                 raise LanguageMismatch()
+            if not current():
+                raise ConversationError("Conversation ended. Start a new chat.")
             saved = None
             if capture:
                 try:
                     saved = await asyncio.to_thread(continuity.save, self.db, item.scope, capture)
                 except (SQLAlchemyError, Conflict):
                     saved = "unconfirmed"
+            if not current():
+                raise ConversationError("Conversation ended. Start a new chat.")
             thread.turns.append((item.prompt, reply))
             thread.updated = monotonic()
             return {**({"discussion": saved} if saved else {}),
                     "provider": item.provider, "conversation_id": key, "reply": reply,
                     "memory_ids": sources if sources is not None else [note["id"] for note in notes]}
         finally:
-            thread.busy = False
-            if not thread.turns:
-                self.threads.pop(key, None)
+            if thread.owner is token:
+                thread.owner = None
+                thread.busy = False
+                if not thread.turns:
+                    self.threads.pop(key, None)

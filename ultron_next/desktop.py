@@ -293,7 +293,9 @@ class Window:
             self.discussion_generation += 1
         session = getattr(self, "session", None)
         if session is not None and hasattr(session, "sync_discussion"):
-            session.sync_discussion(None)
+            generation = (self.discussion_generation
+                          if isinstance(getattr(self, "discussion_generation", None), int) else None)
+            session.sync_discussion(None, generation=generation)
         self.follow_bar.pack_forget()
         if self.screen.comparing is True and self.screen.waiting:
             self.screen.cancel("Screen discussion ended.")
@@ -302,23 +304,28 @@ class Window:
 
     def remember_screen(self, answer):
         preview = self.screen.preview
+        generation = (self.discussion_generation
+                      if isinstance(getattr(self, "discussion_generation", None), int) else None)
         if isinstance(preview, Comparison):
             if (isinstance(self.discussion, ScreenDiscussion) and preview.current
                     and (preview.discussion_id is None or preview.discussion_id == self.discussion.discussion_id)):
                 self.discussion.record_comparison(preview.current, answer)
                 if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
-                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
+                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"),
+                                                 generation=generation)
             return
         if isinstance(preview, FollowUp):
             if (isinstance(self.discussion, ScreenDiscussion)
                     and (preview.discussion_id is None or preview.discussion_id == self.discussion.discussion_id)):
                 self.discussion.record_followup(preview.question, answer)
                 if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
-                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
+                    self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"),
+                                                 generation=generation)
             return
         self.discussion = ScreenDiscussion.start(self.data["scope"], answer)
         if hasattr(self, "session") and hasattr(self.session, "sync_discussion"):
-            self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"))
+            self.session.sync_discussion(self.discussion, provider=self.data.get("provider", "ollama"),
+                                         generation=generation)
         self.follow_bar.pack(fill="x",side="bottom",before=self.chat,pady=4)
 
     def ask_follow(self):

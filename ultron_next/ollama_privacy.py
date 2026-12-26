@@ -147,16 +147,30 @@ class PrivacyGate:
         self._cache = OrderedDict()
         self._lock = Lock()
         self._generation = 0
+        self._active = set()
 
     def _invalidate(self):
         with self._lock:
             self._generation += 1
             self._cache.clear()
+            active = list(self._active)
+        for stop in active:
+            stop.set()
+
+    def recheck(self, generation):
+        """Reject an authorization invalidated after it returned but before dispatch."""
+        with self._lock:
+            if type(generation) is not int or self._generation != generation:
+                raise PrivacyDenied(policy.Reason.STALE)
 
     async def authorize(self, session, *, model, operation, check=None):
         stop = Event()
+        with self._lock:
+            self._active.add(stop)
+            generation = self._generation
         try:
-            return await self._authorize(session, model, operation, check, stop)
+            await self._authorize(session, model, operation, check, stop, generation)
+            return generation
         except PrivacyDenied:
             self._invalidate()
             raise
@@ -165,14 +179,18 @@ class PrivacyGate:
             self._invalidate()
             raise PrivacyDenied() from None
         finally:
+            with self._lock:
+                self._active.discard(stop)
             stop.set()
 
-    async def _authorize(self, session, name, operation, check, stop):
-        with self._lock:
-            generation = self._generation
+    async def _authorize(self, session, name, operation, check, stop, generation):
+        if stop.is_set():
+            raise PrivacyDenied(policy.Reason.STALE)
         if check:
             check()
         enrollment = await asyncio.to_thread(inspect_enrollment)
+        if stop.is_set():
+            raise PrivacyDenied(policy.Reason.STALE)
         if not any(model.name == name for model in enrollment.trust.models):
             raise PrivacyDenied(policy.Reason.UNAPPROVED)
         cloud = policy.parse_cloud_status(await session.metadata("status"))
@@ -192,10 +210,14 @@ class PrivacyGate:
         key = (enrollment, model, references)
         with self._lock:
             cached = self._cache.get(key)
+        if stop.is_set():
+            raise PrivacyDenied(policy.Reason.STALE)
         if check:
             check()
         verified, snapshot = await asyncio.to_thread(
             _artifacts, enrollment.model_root, model, references, cached, stop)
+        if stop.is_set():
+            raise PrivacyDenied(policy.Reason.STALE)
         evidence = policy.ModelEvidence(model, frozenset(capabilities), False, verified)
         observed = monotonic_ns()
 

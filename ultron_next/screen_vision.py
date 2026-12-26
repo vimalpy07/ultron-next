@@ -8,7 +8,7 @@ import json
 import ntpath
 import os
 import re
-from threading import Event
+from threading import Event, RLock
 from time import monotonic
 
 import httpx
@@ -181,38 +181,51 @@ class Preview:
         self.learning_scope = None
         self.hints = ()
         self._help = screen_help.QUICK
+        self._lock = RLock()
 
     def discard(self):
-        self.cancel.set()
-        self.image = None
+        with self._lock:
+            self.cancel.set()
+            self.image = None
 
     def approve(self, choice=screen_help.QUICK, *, scope=None):
-        if self.approved or self.cancel.is_set() or monotonic() >= self.expires:
-            return False
-        if choice not in screen_help.CHOICES:
-            return False
-        self._help = screen_help.resolve(choice, "" if self.question == DEFAULT else self.question)
-        if self._help != screen_help.QUICK:
-            self.learning_scope = scope
-        self.approved = True
-        return True
+        with self._lock:
+            if self.approved or self.cancel.is_set() or monotonic() >= self.expires:
+                return False
+            if choice not in screen_help.CHOICES:
+                return False
+            self._help = screen_help.resolve(choice, "" if self.question == DEFAULT else self.question)
+            if self._help != screen_help.QUICK:
+                self.learning_scope = scope
+            self.approved = True
+            return True
+
+    def _learning_valid(self, scope):
+        return (scope == self.learning_scope and self.approved and self.image
+                and not self.cancel.is_set() and monotonic() < self.expires)
 
     def prepare_learning(self, client, scope):
-        if not self.learning_scope:
-            return
-        if (scope != self.learning_scope or not self.approved or not self.image
-                or self.cancel.is_set() or monotonic() >= self.expires):
-            raise ScreenError("Screen permission changed. Preview again.")
+        with self._lock:
+            if not self.learning_scope:
+                return
+            if not self._learning_valid(scope):
+                raise ScreenError("Screen permission changed. Preview again.")
         rows = client.post("/v1/memories/search", json={"scope":scope,
             "query":"preference learn learning prefer prefers explain"}).raise_for_status().json()
-        self.hints = screen_help.learning_hints(rows, scope)
+        hints = screen_help.learning_hints(rows, scope)
+        with self._lock:
+            if not self._learning_valid(scope):
+                self.hints = ()
+                raise ScreenError("Screen permission changed. Preview again.")
+            self.hints = hints
 
     def take(self):
-        image, self.image = self.image, None
-        if (not self.approved or not image or self.cancel.is_set() or monotonic() >= self.expires
-                or len(image) > MAX_BYTES or not image.startswith(b"\x89PNG\r\n\x1a\n")):
-            raise ScreenError("Screen approval missing, expired or already used.")
-        return image
+        with self._lock:
+            image, self.image = self.image, None
+            if (not self.approved or not image or self.cancel.is_set() or monotonic() >= self.expires
+                    or len(image) > MAX_BYTES or not image.startswith(b"\x89PNG\r\n\x1a\n")):
+                raise ScreenError("Screen approval missing, expired or already used.")
+            return image
 
 
 class Comparison(Preview):
@@ -228,8 +241,9 @@ class Comparison(Preview):
         )
 
     def discard(self):
-        super().discard()
-        self.previous = ""
+        with self._lock:
+            super().discard()
+            self.previous = ""
 
     def prepare_learning(self, client, scope):
         if scope != self.scope:
@@ -252,10 +266,12 @@ class FollowUp:
         self.discussion_id = discussion_id
         self.cancel = Event()
         self.image = None
+        self._lock = RLock()
 
     def discard(self):
-        self.cancel.set()
-        self.context = ""
+        with self._lock:
+            self.cancel.set()
+            self.context = ""
 
     def prepare_learning(self, client, scope):
         if scope != self.scope:
@@ -263,10 +279,11 @@ class FollowUp:
             raise ScreenError("Notebook changed. Ask about the screen again.")
 
     def take(self):
-        context, self.context = self.context, ""
-        if not context or self.cancel.is_set() or monotonic() >= self.expires:
-            raise ScreenError("Screen discussion expired. Ask about the screen again.")
-        return context
+        with self._lock:
+            context, self.context = self.context, ""
+            if not context or self.cancel.is_set() or monotonic() >= self.expires:
+                raise ScreenError("Screen discussion expired. Ask about the screen again.")
+            return context
 
 
 def _redact_answer(answer):
@@ -359,12 +376,20 @@ async def analyze(preview, transport=None, *, dispatch_check=None):
                     raise ScreenError("Screen analysis cancelled.")
                 await asyncio.wait([task],timeout=.1)
             answer = task.result()
+            if dispatch_check is not None:
+                dispatch_check()
+            if preview.cancel.is_set():
+                if isinstance(preview, (FollowUp, Comparison)):
+                    raise ScreenError("Screen discussion ended.")
+                raise ScreenError("Screen analysis cancelled.")
             if isinstance(preview, FollowUp):
-                if monotonic() >= preview.expires or preview.cancel.is_set():
+                if monotonic() >= preview.expires:
                     raise ScreenError("Screen discussion ended.")
                 if screen_help.setup_advice(answer):
                     return "I withheld possible system-changing advice. Ask about the cause or a read-only check."
                 return answer
+            if monotonic() >= preview.expires:
+                raise ScreenError("Screen permission expired. Preview again.")
             if preview.learning_scope:
                 status = ("Learning preferences included" if preview.hints
                           else "No matching learning preferences")
